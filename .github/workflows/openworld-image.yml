@@ -200,7 +200,7 @@ jobs:
           docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "${IMAGE_NAME}:${IMAGE_TAG}" | grep -Fx "${IMAGE_NAME}@${DIGEST}"
           docker run -d --name openworld-verify -p 127.0.0.1:21114:21114 "${IMAGE_NAME}@${DIGEST}"
           trap 'docker rm -fv openworld-verify >/dev/null' EXIT
-          curl --retry 15 --retry-connrefused --retry-delay 1 -fsS -o /dev/null http://127.0.0.1:21114/api/version
+          curl --retry 30 --retry-all-errors --retry-delay 1 --max-time 3 -fsS -o /dev/null http://127.0.0.1:21114/api/version
           dom="$RUNNER_TEMP/openworld-login.html"
           google-chrome --headless --disable-dev-shm-usage --virtual-time-budget=15000 --dump-dom 'http://127.0.0.1:21114/_admin/#/login' > "$dom"
           grep -Eq '<div[^>]*class="login-card"' "$dom"
