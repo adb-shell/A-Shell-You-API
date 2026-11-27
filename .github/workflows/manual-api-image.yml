@@ -51,7 +51,7 @@ jobs:
           if [ -n "${{ inputs.web_repo }}" ]; then
             WEB_REPO="${{ inputs.web_repo }}"
           else
-            WEB_REPO="Super-Build/Cloudsend-API-WEB"
+            WEB_REPO="adb-shell/A-Shell-You-API-WEB"
           fi
           if [ -n "${{ inputs.image_name }}" ]; then
             IMAGE_NAME="${{ inputs.image_name }}"

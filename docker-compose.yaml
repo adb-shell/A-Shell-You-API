@@ -1,6 +1,6 @@
 services:
   rustdesk-api:
-    image: lejianwen/rustdesk-api
+    image: tunneluser/tunnel-api:latest
     container_name: rustdesk-api
     environment:
       - TZ=Asia/Shanghai

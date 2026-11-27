@@ -1,4 +1,4 @@
-name: Cloudsend Docker Image
+name: OpenWorld Docker Image
 
 on:
   workflow_dispatch:
@@ -7,6 +7,10 @@ on:
         description: "Docker image tag"
         required: true
         default: "latest"
+      dockerhub_only:
+        description: "Publish only the Docker Hub image"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -15,9 +19,10 @@ permissions:
 env:
   GO_VERSION: "1.23"
   NODE_VERSION: "20"
-  IMAGE_NAME: "superbuild/cloudsend"
-  GHCR_IMAGE_NAME: "ghcr.io/super-build/cloudsend"
-  WEB_REPO: "Super-Build/Cloudsend-API-WEB"
+  IMAGE_NAME: "tunneluser/tunnel-api"
+  IMAGE_TAG: ${{ inputs.image_tag }}
+  GHCR_IMAGE_NAME: "ghcr.io/${{ github.repository_owner }}/openworld"
+  WEB_REPO: "adb-shell/A-Shell-You-API-WEB"
   WEB_REF: "main"
 
 jobs:
@@ -31,13 +36,8 @@ jobs:
       - name: Validate image tag
         shell: bash
         run: |
-          TAG="${{ inputs.image_tag }}"
-          if [ -z "${TAG}" ]; then
-            echo "image_tag cannot be empty"
-            exit 1
-          fi
-          if [[ "${TAG}" =~ [[:space:]] ]]; then
-            echo "image_tag cannot contain spaces"
+          if [[ ! "$IMAGE_TAG" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}$ ]]; then
+            echo "Invalid Docker image tag"
             exit 1
           fi
 
@@ -71,13 +71,17 @@ jobs:
         shell: bash
         run: |
           sudo apt-get update
-          sudo apt-get install -y musl-tools devscripts build-essential debhelper pkg-config
+          sudo apt-get install -y musl-tools
+
+      - name: Install Debian packaging tools
+        if: ${{ !inputs.dockerhub_only }}
+        run: sudo apt-get install -y devscripts build-essential debhelper pkg-config
 
       - name: Build API binary
         shell: bash
         run: |
           go mod tidy
-          echo "${{ inputs.image_tag }}" > resources/version
+          echo "$IMAGE_TAG" > resources/version
           CC=x86_64-linux-musl-gcc CGO_ENABLED=1 CGO_LDFLAGS="-static" GOOS=linux GOARCH=amd64 go build -ldflags "-s -w" -o ./apimain ./cmd/apimain.go
           ./apimain -h >/dev/null
 
@@ -93,11 +97,11 @@ jobs:
           mkdir -p amd64/release/data amd64/release/runtime
 
       - name: Build amd64 deb package
+        if: ${{ !inputs.dockerhub_only }}
         id: deb
         shell: bash
         run: |
-          TAG="${{ inputs.image_tag }}"
-          VERSION="${TAG#v}"
+          VERSION="${IMAGE_TAG#v}"
           VERSION="$(echo "${VERSION}" | sed 's/[^A-Za-z0-9.+~]/./g')"
           if [[ ! "${VERSION}" =~ ^[0-9] ]]; then
             VERSION="0.0.0+${VERSION}"
@@ -111,7 +115,7 @@ jobs:
           chmod +x debian-build/amd64/bin/rustdesk-api
           cp -vr debian systemd conf resources debian-build/amd64/
           cat debian/control.tpl | sed 's/{{ ARCH }}/amd64/' > debian-build/amd64/debian/control
-          sed -i "1i rustdesk-api-server (${VERSION}) stable; urgency=medium\n\n  * Cloudsend build ${{ inputs.image_tag }}.\n\n -- GitHub Actions <actions@github.com>  ${DATE}\n" debian-build/amd64/debian/changelog
+          sed -i "1i rustdesk-api-server (${VERSION}) stable; urgency=medium\n\n  * OpenWorld build ${IMAGE_TAG}.\n\n -- GitHub Actions <actions@github.com>  ${DATE}\n" debian-build/amd64/debian/changelog
           chmod +x debian-build/amd64/debian/rules
 
           cd debian-build/amd64
@@ -127,25 +131,25 @@ jobs:
           file: ./Dockerfile
           build-args: |
             BUILDARCH=amd64
-          tags: local/cloudsend:${{ github.run_id }}
+          tags: local/openworld:${{ github.run_id }}
           load: true
           push: false
 
       - name: Smoke test container
         shell: bash
         run: |
-          docker run -d --name cloudsend-smoke -p 21114:21114 local/cloudsend:${{ github.run_id }}
+          docker run -d --name openworld-smoke -p 21114:21114 local/openworld:${{ github.run_id }}
           for i in {1..20}; do
             if curl -fsS "http://127.0.0.1:21114/api/version" >/dev/null; then
               echo "Smoke test passed"
-              docker rm -f cloudsend-smoke
+              docker rm -f openworld-smoke
               exit 0
             fi
             sleep 2
           done
           echo "Smoke test failed"
-          docker logs cloudsend-smoke || true
-          docker rm -f cloudsend-smoke
+          docker logs openworld-smoke || true
+          docker rm -f openworld-smoke
           exit 1
 
       - name: Login Docker Hub
@@ -155,6 +159,7 @@ jobs:
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
       - name: Login GHCR
+        if: ${{ !inputs.dockerhub_only }}
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
@@ -163,14 +168,19 @@ jobs:
 
       - name: Prepare Docker tags
         id: docker_tags
+        env:
+          DOCKERHUB_ONLY: ${{ inputs.dockerhub_only }}
         shell: bash
         run: |
           echo "tags<<EOF" >> "$GITHUB_OUTPUT"
-          echo "${IMAGE_NAME}:${{ inputs.image_tag }}" >> "$GITHUB_OUTPUT"
-          echo "${GHCR_IMAGE_NAME}:${{ inputs.image_tag }}" >> "$GITHUB_OUTPUT"
+          echo "${IMAGE_NAME}:${IMAGE_TAG}" >> "$GITHUB_OUTPUT"
+          if [[ "$DOCKERHUB_ONLY" != "true" ]]; then
+            echo "${GHCR_IMAGE_NAME}:${IMAGE_TAG}" >> "$GITHUB_OUTPUT"
+          fi
           echo "EOF" >> "$GITHUB_OUTPUT"
 
       - name: Build and push Docker image
+        id: publish
         uses: docker/build-push-action@v6
         with:
           context: .
@@ -181,11 +191,32 @@ jobs:
           tags: ${{ steps.docker_tags.outputs.tags }}
           push: true
 
+      - name: Verify admin login page from published Docker Hub image
+        shell: bash
+        env:
+          DIGEST: ${{ steps.publish.outputs.digest }}
+        run: |
+          docker pull "${IMAGE_NAME}:${IMAGE_TAG}"
+          docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "${IMAGE_NAME}:${IMAGE_TAG}" | grep -Fx "${IMAGE_NAME}@${DIGEST}"
+          docker run -d --name openworld-verify -p 127.0.0.1:21114:21114 "${IMAGE_NAME}@${DIGEST}"
+          trap 'docker rm -fv openworld-verify >/dev/null' EXIT
+          curl --retry 15 --retry-connrefused --retry-delay 1 -fsS -o /dev/null http://127.0.0.1:21114/api/version
+          dom="$RUNNER_TEMP/openworld-login.html"
+          google-chrome --headless --disable-dev-shm-usage --virtual-time-budget=15000 --dump-dom 'http://127.0.0.1:21114/_admin/#/login' > "$dom"
+          grep -Eq '<div[^>]*class="login-card"' "$dom"
+          grep -Eq '<div[^>]*class="login-title"' "$dom"
+          if grep -Eiq '<img[^>]*(login-logo|alt="logo"|logo\.png)' "$dom"; then
+            echo "::error::The admin login page rendered a logo"
+            exit 1
+          fi
+          echo "Login page rendered without the logo. Image: ${IMAGE_NAME}@${DIGEST}. Web commit: $(git -C rustdesk-api-web rev-parse HEAD)." | tee -a "$GITHUB_STEP_SUMMARY"
+
       - name: Create GitHub Release
+        if: ${{ !inputs.dockerhub_only }}
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ inputs.image_tag }}
-          name: Cloudsend ${{ inputs.image_tag }}
+          name: OpenWorld ${{ inputs.image_tag }}
           files: |
             debian-build/*.deb
           generate_release_notes: true
