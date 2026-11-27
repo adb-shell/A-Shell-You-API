@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 	"github.com/lejianwen/rustdesk-api/v2/model"
 	"github.com/lejianwen/rustdesk-api/v2/utils"
 	"gorm.io/gorm"
@@ -90,35 +91,79 @@ func (us *UserService) GenerateToken(u *model.User) string {
 	if len(Jwt.Key) > 0 {
 		return Jwt.GenerateToken(u.Id)
 	}
-	return utils.Md5(u.Username + time.Now().String())
+	return strings.ReplaceAll(uuid.NewString(), "-", "")
+}
+
+// Take the account write lock before the first read. This also reserves the
+// SQLite writer, where SELECT FOR UPDATE would otherwise be ignored.
+func lockLoginAccount(tx *gorm.DB, userID uint) error {
+	return tx.Model(&model.User{}).Where("id = ?", userID).
+		UpdateColumn("max_devices", gorm.Expr("max_devices")).Error
 }
 
 // Login 登录
 func (us *UserService) Login(u *model.User, llog *model.LoginLog) (*model.UserToken, error) {
-	u.MaxDevices = us.normalizeMaxDevices(u, u.MaxDevices)
-	if err := us.ensureUserDeviceBinding(u, llog); err != nil {
+	if u == nil || u.Id == 0 || llog == nil {
+		return nil, errors.New("LoginFailed")
+	}
+	ut := &model.UserToken{}
+	err := DB.Transaction(func(tx *gorm.DB) error {
+		if err := lockLoginAccount(tx, u.Id); err != nil {
+			return err
+		}
+		var current model.User
+		if err := tx.First(&current, u.Id).Error; err != nil {
+			return err
+		}
+		if !us.CheckUserEnable(&current) {
+			return errors.New("UserDisabled")
+		}
+
+		kind := model.SessionKindWebAdmin
+		if us.shouldBindUserDevice(llog) {
+			kind = model.SessionKindDevice
+			limit := us.normalizeMaxDevices(&current, current.MaxDevices)
+			if err := us.ensureUserDeviceBinding(tx, current.Id, limit, llog); err != nil {
+				return err
+			}
+			if limit == 1 {
+				if err := deviceSessions(tx, current.Id).Delete(&model.UserToken{}).Error; err != nil {
+					return err
+				}
+			}
+		}
+
+		ut.UserId = current.Id
+		ut.DeviceUuid = us.normalizeLoginUuid(llog)
+		ut.DeviceId = llog.DeviceId
+		ut.SessionKind = kind
+		ut.Token = us.GenerateToken(&current)
+		ut.ExpiredAt = us.UserTokenExpireTimestamp()
+		if ut.Token == "" {
+			return errors.New("LoginFailed")
+		}
+		if err := tx.Create(ut).Error; err != nil {
+			return err
+		}
+		entry := *llog
+		entry.UserId = current.Id
+		entry.UserTokenId = ut.Id
+		if err := tx.Create(&entry).Error; err != nil {
+			return err
+		}
+		if llog.Uuid != "" && kind == model.SessionKindDevice {
+			return setFirstPeerOwner(tx.Model(&model.Peer{}).Where("uuid = ?", llog.Uuid), current.Id)
+		}
+		return nil
+	})
+	if err != nil {
 		return nil, err
-	}
-	deviceUUID := us.normalizeLoginUuid(llog)
-	token := us.GenerateToken(u)
-	ut := &model.UserToken{
-		UserId:     u.Id,
-		Token:      token,
-		DeviceUuid: deviceUUID,
-		DeviceId:   llog.DeviceId,
-		ExpiredAt:  us.UserTokenExpireTimestamp(),
-	}
-	if err := DB.Create(ut).Error; err != nil {
-		return nil, err
-	}
-	llog.UserTokenId = ut.Id
-	if err := DB.Create(llog).Error; err != nil {
-		return nil, err
-	}
-	if llog.Uuid != "" {
-		AllService.PeerService.UuidBindUserId(llog.DeviceId, llog.Uuid, u.Id)
 	}
 	return ut, nil
+}
+
+func deviceSessions(tx *gorm.DB, userID uint) *gorm.DB {
+	return tx.Model(&model.UserToken{}).Where("user_id = ? AND session_kind <> ?", userID, model.SessionKindWebAdmin)
 }
 
 // CurUser 获取当前用户
@@ -205,15 +250,31 @@ func (us *UserService) GetUuidByToken(u *model.User, token string) string {
 
 // Logout 退出登录 -> 删除token, 解绑uuid
 func (us *UserService) Logout(u *model.User, token string) error {
-	uuid := us.GetUuidByToken(u, token)
-	err := DB.Where("user_id = ? and token = ?", u.Id, token).Delete(&model.UserToken{}).Error
-	if err != nil {
-		return err
-	}
-	if uuid != "" {
-		AllService.PeerService.UuidUnbindUserId(uuid, u.Id)
-	}
-	return nil
+	return DB.Transaction(func(tx *gorm.DB) error {
+		if err := lockLoginAccount(tx, u.Id); err != nil {
+			return err
+		}
+		var ut model.UserToken
+		err := tx.Where("user_id = ? AND token = ?", u.Id, token).First(&ut).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if err := tx.Delete(&ut).Error; err != nil {
+			return err
+		}
+		if ut.SessionKind == model.SessionKindWebAdmin || ut.DeviceUuid == "" {
+			return nil
+		}
+		var remaining int64
+		if err := deviceSessions(tx, u.Id).Where("device_uuid = ? AND expired_at >= ?", ut.DeviceUuid, time.Now().Unix()).
+			Count(&remaining).Error; err != nil || remaining > 0 {
+			return err
+		}
+		return setFirstPeerOwner(tx.Model(&model.Peer{}).Where("uuid = ? AND user_id = ?", ut.DeviceUuid, u.Id), 0)
+	})
 }
 
 // Delete 删除用户和oauth信息

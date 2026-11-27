@@ -30,15 +30,21 @@ func (us *UserService) NormalizeMaxDevicesForAdminApi(u *model.User, maxDevices 
 	return us.normalizeMaxDevices(u, maxDevices)
 }
 
+// The web console also passes its token to Web Client. Accounts with a
+// finite quota must sign in there as a device to acquire a slot.
+func (us *UserService) CanUseDeviceAPI(u *model.User, token *model.UserToken) bool {
+	return token.SessionKind != model.SessionKindWebAdmin || us.normalizeMaxDevices(u, u.MaxDevices) == -1
+}
+
 func (us *UserService) normalizeLoginUuid(log *model.LoginLog) string {
 	if log == nil {
 		return ""
 	}
-	if log.Uuid != "" {
-		return strings.TrimSpace(log.Uuid)
+	if uuid := strings.TrimSpace(log.Uuid); uuid != "" {
+		return uuid
 	}
-	if log.DeviceId != "" {
-		return "device:" + strings.TrimSpace(log.DeviceId)
+	if id := strings.TrimSpace(log.DeviceId); id != "" {
+		return "device:" + id
 	}
 	return ""
 }
@@ -53,10 +59,7 @@ func (us *UserService) shouldBindUserDevice(log *model.LoginLog) bool {
 	return client != model.LoginLogClientWebAdmin
 }
 
-func (us *UserService) ensureUserDeviceBinding(u *model.User, log *model.LoginLog) error {
-	if !us.shouldBindUserDevice(log) {
-		return nil
-	}
+func (us *UserService) ensureUserDeviceBinding(tx *gorm.DB, userID uint, limit int, log *model.LoginLog) error {
 	uuid := us.normalizeLoginUuid(log)
 	if uuid == "" {
 		return errors.New("DeviceIdentifierMissing")
@@ -64,9 +67,23 @@ func (us *UserService) ensureUserDeviceBinding(u *model.User, log *model.LoginLo
 
 	now := time.Now()
 	device := &model.UserDevice{}
-	err := DB.Where("user_id = ? and uuid = ?", u.Id, uuid).First(device).Error
-	if err == nil {
-		return DB.Model(device).Updates(map[string]interface{}{
+	err := tx.Where("user_id = ? and uuid = ?", userID, uuid).First(device).Error
+	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+		return err
+	}
+	if device.Status != model.UserDeviceStatusBound && limit > 0 {
+		var cnt int64
+		if err := tx.Model(&model.UserDevice{}).
+			Where("user_id = ? and status = ?", userID, model.UserDeviceStatusBound).
+			Count(&cnt).Error; err != nil {
+			return err
+		}
+		if cnt >= int64(limit) {
+			return errors.New("DeviceLimitExceeded")
+		}
+	}
+	if device.Id != 0 {
+		return tx.Model(device).Updates(map[string]interface{}{
 			"status":        model.UserDeviceStatusBound,
 			"device_id":     log.DeviceId,
 			"hostname":      log.DeviceName,
@@ -75,25 +92,8 @@ func (us *UserService) ensureUserDeviceBinding(u *model.User, log *model.LoginLo
 			"last_login_at": custom_types.AutoTime(now),
 		}).Error
 	}
-	if !errors.Is(err, gorm.ErrRecordNotFound) {
-		return err
-	}
-
-	maxDevices := us.normalizeMaxDevices(u, u.MaxDevices)
-	if maxDevices != -1 {
-		var cnt int64
-		if err = DB.Model(&model.UserDevice{}).
-			Where("user_id = ? and status = ?", u.Id, model.UserDeviceStatusBound).
-			Count(&cnt).Error; err != nil {
-			return err
-		}
-		if cnt >= int64(maxDevices) {
-			return errors.New("DeviceLimitExceeded")
-		}
-	}
-
-	return DB.Create(&model.UserDevice{
-		UserId:       u.Id,
+	return tx.Create(&model.UserDevice{
+		UserId:       userID,
 		Uuid:         uuid,
 		DeviceId:     log.DeviceId,
 		Hostname:     log.DeviceName,
@@ -133,64 +133,83 @@ func (us *UserService) UnbindUserDevice(item *model.UserDevice) error {
 	if item == nil || item.Id == 0 {
 		return errors.New("ItemNotFound")
 	}
-	err := DB.Model(item).Update("status", model.UserDeviceStatusUnbound).Error
-	if err != nil {
-		return err
-	}
-	return DB.Where("user_id = ? and (device_uuid = ? or device_id = ?)", item.UserId, item.Uuid, strings.TrimPrefix(item.Uuid, "device:")).Delete(&model.UserToken{}).Error
+	return us.BatchUnbindUserDevices([]uint{item.Id})
 }
 
 func (us *UserService) BatchUnbindUserDevices(ids []uint) error {
-	if len(ids) == 0 {
-		return nil
-	}
-	items := make([]model.UserDevice, 0)
-	if err := DB.Where("id in ?", ids).Find(&items).Error; err != nil {
-		return err
-	}
-	if err := DB.Model(&model.UserDevice{}).Where("id in ?", ids).Update("status", model.UserDeviceStatusUnbound).Error; err != nil {
-		return err
-	}
-	for _, it := range items {
-		_ = DB.Where("user_id = ? and (device_uuid = ? or device_id = ?)", it.UserId, it.Uuid, strings.TrimPrefix(it.Uuid, "device:")).Delete(&model.UserToken{}).Error
-	}
-	return nil
+	return changeDeviceBindings(ids, false)
 }
 
 func (us *UserService) DeleteUserDevice(item *model.UserDevice) error {
 	if item == nil || item.Id == 0 {
 		return errors.New("ItemNotFound")
 	}
-	if item.Status == model.UserDeviceStatusBound {
-		if err := DB.Where("user_id = ? and (device_uuid = ? or device_id = ?)", item.UserId, item.Uuid, strings.TrimPrefix(item.Uuid, "device:")).Delete(&model.UserToken{}).Error; err != nil {
-			return err
-		}
-	}
-	return DB.Delete(&model.UserDevice{}, item.Id).Error
+	return us.BatchDeleteUserDevices([]uint{item.Id})
 }
 
 func (us *UserService) BatchDeleteUserDevices(ids []uint) error {
+	return changeDeviceBindings(ids, true)
+}
+
+func changeDeviceBindings(ids []uint, deleteRows bool) error {
 	if len(ids) == 0 {
 		return nil
 	}
-	items := make([]model.UserDevice, 0)
-	if err := DB.Where("id in ?", ids).Find(&items).Error; err != nil {
+	// Ownership of these IDs is immutable. Discover owners first, then take
+	// the same locks as login in a consistent order and re-read the bindings.
+	var owners []uint
+	if err := DB.Model(&model.UserDevice{}).Where("id IN ?", ids).
+		Distinct("user_id").Order("user_id").Pluck("user_id", &owners).Error; err != nil {
 		return err
 	}
-	for _, it := range items {
-		if it.Status == model.UserDeviceStatusBound {
-			if err := DB.Where("user_id = ? and (device_uuid = ? or device_id = ?)", it.UserId, it.Uuid, strings.TrimPrefix(it.Uuid, "device:")).Delete(&model.UserToken{}).Error; err != nil {
+	if len(owners) == 0 {
+		return nil
+	}
+	return DB.Transaction(func(tx *gorm.DB) error {
+		for _, owner := range owners {
+			if err := lockLoginAccount(tx, owner); err != nil {
 				return err
 			}
 		}
-	}
-	return DB.Where("id in ?", ids).Delete(&model.UserDevice{}).Error
+		bindings := tx.Model(&model.UserDevice{}).Where("id IN ? AND user_id IN ?", ids, owners)
+		var items []model.UserDevice
+		if err := bindings.Session(&gorm.Session{}).Find(&items).Error; err != nil {
+			return err
+		}
+		for _, item := range items {
+			tokens := deviceSessions(tx, item.UserId).Where(
+				"device_uuid = ? OR ((device_uuid = '' OR device_uuid IS NULL) AND device_id = ? AND device_id <> '')",
+				item.Uuid, item.DeviceId)
+			if err := tokens.Delete(&model.UserToken{}).Error; err != nil {
+				return err
+			}
+		}
+		if deleteRows {
+			return bindings.Delete(&model.UserDevice{}).Error
+		}
+		return bindings.Update("status", model.UserDeviceStatusUnbound).Error
+	})
 }
 
 func (us *UserService) ClearUnboundUserDevices(userId uint) error {
-	tx := DB.Model(&model.UserDevice{}).Where("status = ?", model.UserDeviceStatusUnbound)
+	unbound := DB.Model(&model.UserDevice{}).Where("status = ?", model.UserDeviceStatusUnbound)
 	if userId > 0 {
-		tx = tx.Where("user_id = ?", userId)
+		unbound = unbound.Where("user_id = ?", userId)
 	}
-	return tx.Delete(&model.UserDevice{}).Error
+	var owners []uint
+	if err := unbound.Distinct("user_id").Order("user_id").Pluck("user_id", &owners).Error; err != nil {
+		return err
+	}
+	return DB.Transaction(func(tx *gorm.DB) error {
+		for _, owner := range owners {
+			if err := lockLoginAccount(tx, owner); err != nil {
+				return err
+			}
+			if err := tx.Where("user_id = ? AND status = ?", owner, model.UserDeviceStatusUnbound).
+				Delete(&model.UserDevice{}).Error; err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }

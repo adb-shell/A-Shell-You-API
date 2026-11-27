@@ -20,6 +20,7 @@ import (
 	"github.com/lejianwen/rustdesk-api/v2/service"
 	"github.com/lejianwen/rustdesk-api/v2/utils"
 	"github.com/spf13/cobra"
+	"gorm.io/gorm"
 )
 
 const DatabaseVersion = 269
@@ -331,6 +332,15 @@ func ensureSchemaCompatibility() {
 	ensureColumn(&model.UserDevice{}, "hostname")
 	ensureColumn(&model.UserToken{}, "device_uuid")
 	ensureColumn(&model.UserToken{}, "device_id")
+	ensureColumn(&model.UserToken{}, "session_kind")
+	// Older tokens stored their login channel only in the audit record.
+	webLogins := db.Model(&model.LoginLog{}).Select("user_token_id").Where("client = ?", model.LoginLogClientWebAdmin)
+	err := db.Model(&model.UserToken{}).Where("session_kind = ?", "").
+		UpdateColumn("session_kind", gorm.Expr("CASE WHEN id IN (?) THEN ? ELSE ? END",
+			webLogins, model.SessionKindWebAdmin, model.SessionKindDevice)).Error
+	if err != nil {
+		global.Logger.Fatalf("failed to classify existing login sessions: %v", err)
+	}
 }
 
 func ensureColumn(table interface{}, column string) {

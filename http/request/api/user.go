@@ -1,6 +1,10 @@
 package api
 
-import "strings"
+import (
+	"strings"
+
+	"github.com/lejianwen/rustdesk-api/v2/model"
+)
 
 /*
 *
@@ -28,6 +32,14 @@ type DeviceInfoInLogin struct {
 	Name string `json:"name" label:"name"`
 	Os   string `json:"os" label:"os"`
 	Type string `json:"type" label:"type"`
+}
+
+func (d DeviceInfoInLogin) ClientType() string {
+	client := strings.TrimSpace(d.Type)
+	if client == "" || strings.EqualFold(client, model.LoginLogClientWebAdmin) {
+		return model.LoginLogClientApp
+	}
+	return client
 }
 
 type LoginForm struct {

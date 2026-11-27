@@ -50,7 +50,7 @@ func (o *Oauth) OidcAuth(c *gin.Context) {
 		Uuid:       f.NormalizeUuid(),
 		DeviceName: f.DeviceInfo.Name,
 		DeviceOs:   f.DeviceInfo.Os,
-		DeviceType: strings.TrimSpace(f.DeviceInfo.Type),
+		DeviceType: f.DeviceInfo.ClientType(),
 		Verifier:   verifier,
 		Nonce:      nonce,
 	}, 5*60)

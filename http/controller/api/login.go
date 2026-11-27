@@ -57,11 +57,9 @@ func (l *Login) Login(c *gin.Context) {
 	}
 
 	ref := c.GetHeader("referer")
-	clientType := strings.TrimSpace(f.DeviceInfo.Type)
+	clientType := f.DeviceInfo.ClientType()
 	if ref != "" {
 		clientType = model.LoginLogClientWeb
-	} else if clientType == "" {
-		clientType = model.LoginLogClientApp
 	}
 
 	ut, loginErr := service.AllService.UserService.Login(u, &model.LoginLog{
