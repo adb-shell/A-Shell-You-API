@@ -65,7 +65,10 @@ func (us *UserService) InfoByUsernamePassword(username, password string) *model.
 		return &model.User{}
 	}
 	if newHash != "" {
-		DB.Model(u).Update("password", newHash)
+		result := DB.Model(u).Where("password = ?", u.Password).Update("password", newHash)
+		if result.Error != nil || result.RowsAffected != 1 {
+			return &model.User{}
+		}
 		u.Password = newHash
 	}
 	return u
@@ -83,6 +86,9 @@ func (us *UserService) InfoByAccessToken(token string) (*model.User, *model.User
 		return u, ut
 	}
 	DB.Where("id = ?", ut.UserId).First(u)
+	if !us.CheckUserEnable(u) {
+		return &model.User{}, ut
+	}
 	return u, ut
 }
 
@@ -102,11 +108,21 @@ func lockLoginAccount(tx *gorm.DB, userID uint) error {
 }
 
 // Login 登录
-func (us *UserService) Login(u *model.User, llog *model.LoginLog) (*model.UserToken, error) {
+type DeviceLogin struct {
+	Proof          *DeviceProof
+	ActivationCode string // Deprecated compatibility field; grants no enrollment authority.
+}
+
+func (us *UserService) Login(u *model.User, llog *model.LoginLog, deviceAuth ...DeviceLogin) (*model.UserToken, error) {
 	if u == nil || u.Id == 0 || llog == nil {
 		return nil, errors.New("LoginFailed")
 	}
 	ut := &model.UserToken{}
+	var loginAuth DeviceLogin
+	if len(deviceAuth) == 1 {
+		loginAuth = deviceAuth[0]
+	}
+	banned := false
 	err := DB.Transaction(func(tx *gorm.DB) error {
 		if err := lockLoginAccount(tx, u.Id); err != nil {
 			return err
@@ -115,22 +131,55 @@ func (us *UserService) Login(u *model.User, llog *model.LoginLog) (*model.UserTo
 		if err := tx.First(&current, u.Id).Error; err != nil {
 			return err
 		}
+		if current.Banned {
+			return ErrAccountBanned
+		}
+		// Credential verification precedes this transaction in the HTTP layer.
+		// A concurrent password reset must invalidate that earlier result.
+		if current.Password != u.Password {
+			return errors.New("LoginFailed")
+		}
 		if !us.CheckUserEnable(&current) {
 			return errors.New("UserDisabled")
 		}
 
 		kind := model.SessionKindWebAdmin
 		if us.shouldBindUserDevice(llog) {
+			if loginAuth.Proof == nil {
+				return errors.New("DeviceProofRequired")
+			}
 			kind = model.SessionKindDevice
-			limit := us.normalizeMaxDevices(&current, current.MaxDevices)
-			if err := us.ensureUserDeviceBinding(tx, current.Id, limit, llog); err != nil {
+			if err := us.checkDeviceEntitlement(&current, us.normalizeLoginUuid(llog)); err != nil {
 				return err
 			}
-			if limit == 1 {
-				if err := deviceSessions(tx, current.Id).Delete(&model.UserToken{}).Error; err != nil {
+			limit := us.normalizeMaxDevices(&current, current.MaxDevices)
+			var err error
+			banned, err = us.enforceOnlineLimit(tx, &current)
+			if err != nil || banned {
+				return err
+			}
+			if err := checkBindingLimit(tx, current.Id, limit); err != nil {
+				return err
+			}
+			if err := us.ensureUserDeviceBinding(tx, current.Id, limit, llog, loginAuth); err != nil {
+				return err
+			}
+			ut.KeyFingerprint = loginAuth.Proof.fingerprint
+			if err := deviceSessions(tx, current.Id).
+				Where("device_uuid = ? OR key_fingerprint = ? OR key_fingerprint = '' OR expired_at <= ?", us.normalizeLoginUuid(llog), ut.KeyFingerprint, time.Now().Unix()).
+				Delete(&model.UserToken{}).Error; err != nil {
+				return err
+			}
+			if limit > 0 {
+				var sessions int64
+				if err := deviceSessions(tx, current.Id).Count(&sessions).Error; err != nil {
 					return err
 				}
+				if sessions >= int64(limit) {
+					return errors.New("SessionLimitExceeded")
+				}
 			}
+			ut.LastSeenAt = time.Now().Unix()
 		}
 
 		ut.UserId = current.Id
@@ -158,6 +207,9 @@ func (us *UserService) Login(u *model.User, llog *model.LoginLog) (*model.UserTo
 	})
 	if err != nil {
 		return nil, err
+	}
+	if banned {
+		return nil, ErrAccountBanned
 	}
 	return ut, nil
 }
@@ -218,7 +270,7 @@ func (us *UserService) ListIdAndNameByGroupId(groupId uint) (res []*model.User) 
 
 // CheckUserEnable 判断用户是否禁用
 func (us *UserService) CheckUserEnable(u *model.User) bool {
-	return u.Status == model.COMMON_STATUS_ENABLE
+	return u != nil && u.Id != 0 && !u.Banned && u.Status == model.COMMON_STATUS_ENABLE
 }
 
 // Create 创建
@@ -330,7 +382,19 @@ func (us *UserService) Update(u *model.User) error {
 			return errors.New("The last admin user cannot be disabled or demoted")
 		}
 	}
-	return DB.Model(u).Updates(u).Error
+	return DB.Transaction(func(tx *gorm.DB) error {
+		if err := lockLoginAccount(tx, u.Id); err != nil {
+			return err
+		}
+		if err := checkBindingLimit(tx, u.Id, u.MaxDevices); err != nil {
+			return err
+		}
+		// Ban state is controlled exclusively by the audited ban/unban endpoints.
+		if err := tx.Model(u).Omit("banned").Updates(u).Error; err != nil {
+			return err
+		}
+		return tx.Where("user_id = ?", u.Id).Delete(&model.UserToken{}).Error
+	})
 }
 
 // FlushToken 清空token
@@ -355,17 +419,23 @@ func (us *UserService) UpdatePassword(u *model.User, password string) error {
 	if err != nil {
 		return err
 	}
-	err = DB.Model(u).Update("password", u.Password).Error
-	if err != nil {
-		return err
-	}
-	err = us.FlushToken(u)
-	return err
+	return DB.Transaction(func(tx *gorm.DB) error {
+		if err := lockLoginAccount(tx, u.Id); err != nil {
+			return err
+		}
+		if err := tx.Model(u).Update("password", u.Password).Error; err != nil {
+			return err
+		}
+		if err := tx.Where("user_id = ?", u.Id).Delete(&model.DeviceActivation{}).Error; err != nil {
+			return err
+		}
+		return tx.Where("user_id = ?", u.Id).Delete(&model.UserToken{}).Error
+	})
 }
 
 // IsAdmin 是否管理员
 func (us *UserService) IsAdmin(u *model.User) bool {
-	return u != nil && *u.IsAdmin
+	return u != nil && u.IsAdmin != nil && *u.IsAdmin
 }
 
 // RouteNames
@@ -432,8 +502,8 @@ func (us *UserService) RegisterByOauth(oauthUser *model.OauthUser, op string) (e
 	username := us.formatUsername(oauthUser.Username)
 	usernameUnique := us.GenerateUsernameByOauth(username)
 	user := &model.User{
-		Username: usernameUnique,
-		GroupId:  1,
+		Username:   usernameUnique,
+		GroupId:    1,
 		MaxDevices: 1,
 	}
 	oauthUser.ToUser(user, false)
@@ -501,12 +571,12 @@ func (us *UserService) IsPasswordEmptyByUser(u *model.User) bool {
 // Register 注册, 如果用户名已存在则返回nil
 func (us *UserService) Register(username string, email string, password string, status model.StatusCode) *model.User {
 	u := &model.User{
-		Username: username,
-		Email:    email,
-		Password: password,
-		GroupId:  1,
+		Username:   username,
+		Email:      email,
+		Password:   password,
+		GroupId:    1,
 		MaxDevices: 1,
-		Status:   status,
+		Status:     status,
 	}
 	err := us.Create(u)
 	if err != nil {

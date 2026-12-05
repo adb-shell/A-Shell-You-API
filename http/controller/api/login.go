@@ -8,6 +8,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/lejianwen/rustdesk-api/v2/global"
+	"github.com/lejianwen/rustdesk-api/v2/http/middleware"
 	"github.com/lejianwen/rustdesk-api/v2/http/request/api"
 	"github.com/lejianwen/rustdesk-api/v2/http/response"
 	apiResp "github.com/lejianwen/rustdesk-api/v2/http/response/api"
@@ -15,7 +16,7 @@ import (
 	"github.com/lejianwen/rustdesk-api/v2/service"
 )
 
-type Login struct {}
+type Login struct{}
 
 func (l *Login) Login(c *gin.Context) {
 	if global.Config.App.DisablePwdLogin {
@@ -26,6 +27,11 @@ func (l *Login) Login(c *gin.Context) {
 	loginLimiter := global.LoginLimiter
 	clientIp := c.ClientIP()
 
+	proof, _, proofErr := middleware.ReadDeviceProof(c, "")
+	if proofErr != nil {
+		c.JSON(401, gin.H{"error": "DeviceProofRequired"})
+		return
+	}
 	f := &api.LoginForm{}
 	err := c.ShouldBindJSON(f)
 	if err != nil {
@@ -51,6 +57,10 @@ func (l *Login) Login(c *gin.Context) {
 		return
 	}
 
+	if u.Banned {
+		c.JSON(401, gin.H{"error": "AccountBanned"})
+		return
+	}
 	if !service.AllService.UserService.CheckUserEnable(u) {
 		response.Error(c, response.TranslateMsg(c, "UserDisabled"))
 		return
@@ -63,15 +73,15 @@ func (l *Login) Login(c *gin.Context) {
 	}
 
 	ut, loginErr := service.AllService.UserService.Login(u, &model.LoginLog{
-		UserId:   u.Id,
-		Client:   clientType,
-		DeviceId: f.NormalizeDeviceId(),
+		UserId:     u.Id,
+		Client:     clientType,
+		DeviceId:   f.NormalizeDeviceId(),
 		DeviceName: strings.TrimSpace(f.DeviceInfo.Name),
-		Uuid:     f.NormalizeUuid(),
-		Ip:       c.ClientIP(),
-		Type:     model.LoginLogTypeAccount,
-		Platform: f.DeviceInfo.Os,
-	})
+		Uuid:       f.NormalizeUuid(),
+		Ip:         c.ClientIP(),
+		Type:       model.LoginLogTypeAccount,
+		Platform:   f.DeviceInfo.Os,
+	}, service.DeviceLogin{Proof: proof, ActivationCode: f.ActivationCode})
 	if loginErr != nil {
 		msg := response.TranslateMsg(c, loginErr.Error())
 		if loginErr.Error() == "DeviceLimitExceeded" || loginErr.Error() == "DeviceIdentifierMissing" {

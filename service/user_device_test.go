@@ -27,7 +27,7 @@ func setupLoginTest(t *testing.T, limit int) (*UserService, *model.User) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { pool.Close() })
-	if err := db.AutoMigrate(&model.User{}, &model.UserDevice{}, &model.UserToken{}, &model.LoginLog{}, &model.Peer{}); err != nil {
+	if err := db.AutoMigrate(&model.User{}, &model.UserDevice{}, &model.UserToken{}, &model.LoginLog{}, &model.Peer{}, &model.DeviceActivation{}, &model.DeviceChallenge{}, &model.UserBan{}); err != nil {
 		t.Fatal(err)
 	}
 	prevDB, prevConfig, prevJWT := DB, Config, Jwt
@@ -46,9 +46,19 @@ func pcLogin(uuid string) *model.LoginLog {
 	return &model.LoginLog{Client: model.LoginLogClientApp, Uuid: uuid, DeviceId: "pc", Ip: "192.0.2.1"}
 }
 
+// Service tests supply a verified identity. Cryptographic verification is
+// exercised independently in device_proof_test.go.
+func testLogin(us *UserService, user *model.User, entry *model.LoginLog) (*model.UserToken, error) {
+	if entry.Client == model.LoginLogClientWebAdmin {
+		return us.Login(user, entry)
+	}
+	fingerprint := digestHex([]byte(entry.Uuid))
+	return us.Login(user, entry, DeviceLogin{Proof: &DeviceProof{fingerprint: fingerprint}})
+}
+
 func loginOK(t *testing.T, us *UserService, user *model.User, entry *model.LoginLog) *model.UserToken {
 	t.Helper()
-	token, err := us.Login(user, entry)
+	token, err := testLogin(us, user, entry)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -57,8 +67,8 @@ func loginOK(t *testing.T, us *UserService, user *model.User, entry *model.Login
 
 func checkDeviceToken(t *testing.T, us *UserService, token *model.UserToken, valid bool) {
 	t.Helper()
-	user, stored := us.InfoByAccessToken(token.Token)
-	if got := user.Id != 0 && us.CanUseDeviceAPI(user, stored); got != valid {
+	_, _, err := us.AuthenticateDevice(token.Token, &DeviceProof{fingerprint: token.KeyFingerprint}, token.DeviceUuid, token.DeviceId)
+	if got := err == nil; got != valid {
 		t.Fatalf("device token id %d accepted = %v, want %v", token.Id, got, valid)
 	}
 }
@@ -82,7 +92,7 @@ func TestSingleDeviceConcurrentSessions(t *testing.T) {
 	for i := 0; i < workers; i++ {
 		go func() {
 			<-start
-			token, err := us.Login(user, pcLogin("same"))
+			token, err := testLogin(us, user, pcLogin("same"))
 			results <- result{token, err}
 		}()
 	}
@@ -138,7 +148,7 @@ func TestConcurrentAllocationAndRebind(t *testing.T) {
 	for _, id := range []string{"pc-a", "pc-b"} {
 		go func(id string) {
 			<-start
-			token, err := us.Login(user, pcLogin(id))
+			token, err := testLogin(us, user, pcLogin(id))
 			results <- attempt{id, token, err}
 		}(id)
 	}
@@ -157,7 +167,7 @@ func TestConcurrentAllocationAndRebind(t *testing.T) {
 	if successes != 1 {
 		t.Fatalf("%d devices acquired the last slot", successes)
 	}
-	if _, err := us.Login(user, pcLogin("original")); err == nil || err.Error() != "DeviceLimitExceeded" {
+	if _, err := testLogin(us, user, pcLogin("original")); err == nil || err.Error() != "DeviceLimitExceeded" {
 		t.Fatalf("rebind with all slots occupied: %v", err)
 	}
 	checkDeviceToken(t, us, winner.token, true)
@@ -189,7 +199,7 @@ func TestLoginRollbackKeepsPriorSession(t *testing.T) {
 	}
 	entry := pcLogin("same")
 	entry.DeviceName = "replacement"
-	if _, err := us.Login(user, entry); err == nil {
+	if _, err := testLogin(us, user, entry); err == nil {
 		t.Fatal("expected the log insertion to fail")
 	}
 	checkDeviceToken(t, us, original, true)
@@ -211,7 +221,7 @@ func TestUnbindRacingWithLogin(t *testing.T) {
 	}
 	done := make(chan error, 1)
 	go func() { done <- us.UnbindUserDevice(&device) }()
-	replacement, loginErr := us.Login(user, pcLogin("same"))
+	replacement, loginErr := testLogin(us, user, pcLogin("same"))
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}

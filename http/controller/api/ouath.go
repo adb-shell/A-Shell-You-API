@@ -6,6 +6,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/lejianwen/rustdesk-api/v2/global"
+	"github.com/lejianwen/rustdesk-api/v2/http/middleware"
 	"github.com/lejianwen/rustdesk-api/v2/http/request/api"
 	"github.com/lejianwen/rustdesk-api/v2/http/response"
 	apiResp "github.com/lejianwen/rustdesk-api/v2/http/response/api"
@@ -28,8 +29,13 @@ type Oauth struct {
 // @Failure 500 {object} response.ErrorResponse
 // @Router /oidc/auth [post]
 func (o *Oauth) OidcAuth(c *gin.Context) {
+	proof, _, err := middleware.ReadDeviceProof(c, "")
+	if err != nil {
+		c.JSON(401, gin.H{"error": "DeviceProofRequired"})
+		return
+	}
 	f := &api.OidcAuthRequest{}
-	err := c.ShouldBindJSON(&f)
+	err = c.ShouldBindJSON(&f)
 	if err != nil {
 		response.Error(c, response.TranslateMsg(c, "ParamsError")+err.Error())
 		return
@@ -44,15 +50,17 @@ func (o *Oauth) OidcAuth(c *gin.Context) {
 	}
 
 	service.AllService.OauthService.SetOauthCache(state, &service.OauthCacheItem{
-		Action:     service.OauthActionTypeLogin,
-		Id:         f.NormalizeDeviceId(),
-		Op:         f.Op,
-		Uuid:       f.NormalizeUuid(),
-		DeviceName: f.DeviceInfo.Name,
-		DeviceOs:   f.DeviceInfo.Os,
-		DeviceType: f.DeviceInfo.ClientType(),
-		Verifier:   verifier,
-		Nonce:      nonce,
+		Action:               service.OauthActionTypeLogin,
+		Id:                   f.NormalizeDeviceId(),
+		Op:                   f.Op,
+		Uuid:                 f.NormalizeUuid(),
+		DeviceName:           f.DeviceInfo.Name,
+		DeviceOs:             f.DeviceInfo.Os,
+		DeviceType:           f.DeviceInfo.ClientType(),
+		DeviceKeyFingerprint: proof.Fingerprint(),
+		DeviceActivationCode: f.ActivationCode,
+		Verifier:             verifier,
+		Nonce:                nonce,
 	}, 5*60)
 	//fmt.Println("code url", code, url)
 	c.JSON(http.StatusOK, gin.H{
@@ -93,6 +101,15 @@ func (o *Oauth) OidcAuthQueryPre(c *gin.Context) (*model.User, *model.UserToken)
 		return nil, nil
 	}
 
+	var proof *service.DeviceProof
+	if v.DeviceType != model.LoginLogClientWebAdmin {
+		var err error
+		proof, _, err = middleware.ReadDeviceProof(c, "")
+		if err != nil || proof.Fingerprint() != v.DeviceKeyFingerprint {
+			c.JSON(401, gin.H{"error": "DeviceProofRequired"})
+			return nil, nil
+		}
+	}
 	// 删除 OAuth 缓存
 	service.AllService.OauthService.DeleteOauthCache(q.Code)
 
@@ -102,15 +119,15 @@ func (o *Oauth) OidcAuthQueryPre(c *gin.Context) (*model.User, *model.UserToken)
 		clientType = model.LoginLogClientApp
 	}
 	ut, loginErr := service.AllService.UserService.Login(u, &model.LoginLog{
-		UserId:   u.Id,
-		Client:   clientType,
-		DeviceId: v.Id,
+		UserId:     u.Id,
+		Client:     clientType,
+		DeviceId:   v.Id,
 		DeviceName: v.DeviceName,
-		Uuid:     v.Uuid,
-		Ip:       c.ClientIP(),
-		Type:     model.LoginLogTypeOauth,
-		Platform: v.DeviceOs,
-	})
+		Uuid:       v.Uuid,
+		Ip:         c.ClientIP(),
+		Type:       model.LoginLogTypeOauth,
+		Platform:   v.DeviceOs,
+	}, service.DeviceLogin{Proof: proof, ActivationCode: v.DeviceActivationCode})
 	if loginErr != nil {
 		msg := response.TranslateMsg(c, loginErr.Error())
 		if loginErr.Error() == "DeviceLimitExceeded" || loginErr.Error() == "DeviceIdentifierMissing" {

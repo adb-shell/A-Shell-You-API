@@ -3,13 +3,14 @@ package api
 import "strings"
 
 type OidcAuthRequest struct {
-	DeviceInfo DeviceInfoInLogin `json:"deviceInfo" label:"设备信息"`
-	Id         string            `json:"id" label:"id"`
-	MyId       string            `json:"my_id" label:"my_id"`
-	DeviceId   string            `json:"device_id" label:"device_id"`
-	Op         string            `json:"op" label:"op"`
-	Uuid       string            `json:"uuid" label:"uuid"`
-	DeviceUuid string            `json:"device_uuid" label:"device_uuid"`
+	ActivationCode string            `json:"activation_code"`
+	DeviceInfo     DeviceInfoInLogin `json:"deviceInfo" label:"设备信息"`
+	Id             string            `json:"id" label:"id"`
+	MyId           string            `json:"my_id" label:"my_id"`
+	DeviceId       string            `json:"device_id" label:"device_id"`
+	Op             string            `json:"op" label:"op"`
+	Uuid           string            `json:"uuid" label:"uuid"`
+	DeviceUuid     string            `json:"device_uuid" label:"device_uuid"`
 }
 
 func (f *OidcAuthRequest) NormalizeDeviceId() string {

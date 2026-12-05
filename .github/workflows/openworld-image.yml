@@ -3,6 +3,10 @@ name: OpenWorld Docker Image
 on:
   workflow_dispatch:
     inputs:
+      web_ref:
+        description: "WEB test branch or its reviewed commit SHA"
+        required: true
+        default: "test"
       image_tag:
         description: "Docker image tag"
         required: true
@@ -23,7 +27,7 @@ env:
   IMAGE_TAG: ${{ inputs.image_tag }}
   GHCR_IMAGE_NAME: "ghcr.io/${{ github.repository_owner }}/openworld"
   WEB_REPO: "adb-shell/A-Shell-You-API-WEB"
-  WEB_REF: "main"
+  WEB_REF: ${{ inputs.web_ref }}
 
 jobs:
   build-and-push:
@@ -76,6 +80,11 @@ jobs:
       - name: Install Debian packaging tools
         if: ${{ !inputs.dockerhub_only }}
         run: sudo apt-get install -y devscripts build-essential debhelper pkg-config
+
+      - name: Verify account security and migration
+        run: |
+          go mod tidy
+          go test ./service ./cmd ./http/...
 
       - name: Build API binary
         shell: bash

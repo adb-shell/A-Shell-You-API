@@ -13,6 +13,26 @@ import (
 type Index struct {
 }
 
+func (i *Index) DeviceChallenge(c *gin.Context) {
+	if !service.AllowDeviceChallenge(c.ClientIP()) {
+		c.Header("Retry-After", "60")
+		c.JSON(429, gin.H{"error": "ChallengeRateLimited"})
+		return
+	}
+	nonce, err := service.NewDeviceChallenge()
+	if err != nil {
+		c.JSON(503, gin.H{"error": "ChallengeUnavailable"})
+		return
+	}
+	c.Header("Cache-Control", "no-store")
+	c.JSON(200, gin.H{"challenge": nonce, "expires_in": 60})
+}
+
+func (i *Index) SessionHeartbeat(c *gin.Context) {
+	c.Header("Cache-Control", "no-store")
+	c.JSON(200, gin.H{"server_time": time.Now().Unix(), "lease_seconds": 90, "heartbeat_seconds": 20})
+}
+
 // Index 首页
 // @Tags 首页
 // @Summary 首页

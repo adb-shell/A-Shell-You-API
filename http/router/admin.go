@@ -39,6 +39,12 @@ func Init(g *gin.Engine) {
 	AddressBookCollectionRuleBind(adg)
 	UserTokenBind(adg)
 	UserDeviceBind(adg)
+	security := &admin.AccountSecurity{}
+	securityRoutes := adg.Group("/account_security").Use(middleware.AdminPrivilege())
+	securityRoutes.GET("/bans", security.List)
+	securityRoutes.POST("/ban", security.Ban)
+	securityRoutes.POST("/unban", security.Unban)
+	securityRoutes.POST("/activation", security.Activation)
 
 	//deprecated by ConfigBind
 	//rs := &admin.Rustdesk{}

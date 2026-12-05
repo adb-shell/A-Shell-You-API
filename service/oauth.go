@@ -35,20 +35,22 @@ type OidcEndpoint struct {
 }
 
 type OauthCacheItem struct {
-	UserId     uint   `json:"user_id"`
-	Id         string `json:"id"` //rustdesk的设备ID
-	Op         string `json:"op"`
-	Action     string `json:"action"`
-	Uuid       string `json:"uuid"`
-	DeviceName string `json:"device_name"`
-	DeviceOs   string `json:"device_os"`
-	DeviceType string `json:"device_type"`
-	OpenId     string `json:"open_id"`
-	Username   string `json:"username"`
-	Name       string `json:"name"`
-	Email      string `json:"email"`
-	Verifier   string `json:"verifier"` // used for oauth pkce
-	Nonce      string `json:"nonce"`
+	DeviceActivationCode string `json:"device_activation_code,omitempty"`
+	DeviceKeyFingerprint string `json:"device_key_fingerprint"`
+	UserId               uint   `json:"user_id"`
+	Id                   string `json:"id"` //rustdesk的设备ID
+	Op                   string `json:"op"`
+	Action               string `json:"action"`
+	Uuid                 string `json:"uuid"`
+	DeviceName           string `json:"device_name"`
+	DeviceOs             string `json:"device_os"`
+	DeviceType           string `json:"device_type"`
+	OpenId               string `json:"open_id"`
+	Username             string `json:"username"`
+	Name                 string `json:"name"`
+	Email                string `json:"email"`
+	Verifier             string `json:"verifier"` // used for oauth pkce
+	Nonce                string `json:"nonce"`
 }
 
 func (oci *OauthCacheItem) ToOauthUser() *model.OauthUser {

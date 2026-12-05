@@ -3,6 +3,7 @@ package middleware
 import (
 	"github.com/gin-gonic/gin"
 	"github.com/lejianwen/rustdesk-api/v2/http/response"
+	"github.com/lejianwen/rustdesk-api/v2/model"
 	"github.com/lejianwen/rustdesk-api/v2/service"
 )
 
@@ -18,7 +19,7 @@ func BackendUserAuth() gin.HandlerFunc {
 			return
 		}
 		user, ut := service.AllService.UserService.InfoByAccessToken(token)
-		if user.Id == 0 {
+		if user.Id == 0 || ut.SessionKind != model.SessionKindWebAdmin {
 			response.Fail(c, 403, response.TranslateMsg(c, "NeedLogin"))
 			c.Abort()
 			return

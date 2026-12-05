@@ -29,6 +29,7 @@ func ApiInit(g *gin.Engine) {
 		frg.GET("/version", i.Version)
 
 		frg.POST("/heartbeat", i.Heartbeat)
+		frg.GET("/session/challenge", i.DeviceChallenge)
 	}
 
 	{
@@ -74,6 +75,7 @@ func ApiInit(g *gin.Engine) {
 	}
 
 	frg.Use(middleware.RustAuth())
+	frg.POST("/session/heartbeat", (&api.Index{}).SessionHeartbeat)
 	{
 		u := &api.User{}
 		frg.GET("/user/info", u.Info)
