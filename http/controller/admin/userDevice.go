@@ -48,20 +48,21 @@ func (ct *UserDevice) List(c *gin.Context) {
 			username = u.Username
 		}
 		res = append(res, gin.H{
-			"id":             item.Id,
-			"user_id":        item.UserId,
-			"username":       username,
-			"max_devices":    maxDevices,
-			"uuid":           item.Uuid,
-			"device_id":      item.DeviceId,
-			"hostname":       hostname,
-			"platform":       item.Platform,
-			"ip":             item.Ip,
-			"status":         item.Status,
-			"first_login_at": item.FirstLoginAt,
-			"last_login_at":  item.LastLoginAt,
-			"created_at":     item.CreatedAt,
-			"updated_at":     item.UpdatedAt,
+			"id":              item.Id,
+			"user_id":         item.UserId,
+			"username":        username,
+			"max_devices":     maxDevices,
+			"uuid":            item.Uuid,
+			"key_fingerprint": item.KeyFingerprint,
+			"device_id":       item.DeviceId,
+			"hostname":        hostname,
+			"platform":        item.Platform,
+			"ip":              item.Ip,
+			"status":          item.Status,
+			"first_login_at":  item.FirstLoginAt,
+			"last_login_at":   item.LastLoginAt,
+			"created_at":      item.CreatedAt,
+			"updated_at":      item.UpdatedAt,
 		})
 	}
 
@@ -93,7 +94,7 @@ func (ct *UserDevice) SetLimit(c *gin.Context) {
 
 	normalized := service.AllService.UserService.NormalizeMaxDevicesForAdminApi(u, f.MaxDevices)
 	u.MaxDevices = normalized
-	if err := global.DB.Model(u).Update("max_devices", normalized).Error; err != nil {
+	if err := service.AllService.UserService.SetDeviceLimit(u.Id, normalized); err != nil {
 		response.Fail(c, 101, response.TranslateMsg(c, "OperationFailed")+err.Error())
 		return
 	}

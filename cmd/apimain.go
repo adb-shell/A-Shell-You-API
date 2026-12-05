@@ -20,6 +20,7 @@ import (
 	"github.com/lejianwen/rustdesk-api/v2/service"
 	"github.com/lejianwen/rustdesk-api/v2/utils"
 	"github.com/spf13/cobra"
+	"gorm.io/gorm"
 )
 
 const DatabaseVersion = 269
@@ -331,6 +332,22 @@ func ensureSchemaCompatibility() {
 	ensureColumn(&model.UserDevice{}, "hostname")
 	ensureColumn(&model.UserToken{}, "device_uuid")
 	ensureColumn(&model.UserToken{}, "device_id")
+	ensureColumn(&model.UserToken{}, "session_kind")
+	ensureColumn(&model.UserToken{}, "key_fingerprint")
+	ensureColumn(&model.UserToken{}, "last_seen_at")
+	ensureColumn(&model.UserDevice{}, "key_fingerprint")
+	ensureColumn(&model.User{}, "banned")
+	if err := db.AutoMigrate(&model.UserBan{}, &model.DeviceChallenge{}, &model.DeviceActivation{}); err != nil {
+		global.Logger.Fatalf("account security migration failed: %v", err)
+	}
+	// Older tokens stored their login channel only in the audit record.
+	webLogins := db.Model(&model.LoginLog{}).Select("user_token_id").Where("client = ?", model.LoginLogClientWebAdmin)
+	err := db.Model(&model.UserToken{}).Where("session_kind = ?", "").
+		UpdateColumn("session_kind", gorm.Expr("CASE WHEN id IN (?) THEN ? ELSE ? END",
+			webLogins, model.SessionKindWebAdmin, model.SessionKindDevice)).Error
+	if err != nil {
+		global.Logger.Fatalf("failed to classify existing login sessions: %v", err)
+	}
 }
 
 func ensureColumn(table interface{}, column string) {
@@ -342,7 +359,7 @@ func ensureColumn(table interface{}, column string) {
 		return
 	}
 	if err := db.Migrator().AddColumn(table, column); err != nil {
-		global.Logger.Warnf("schema compatibility: failed to add column %s: %v", column, err)
+		global.Logger.Fatalf("schema compatibility: failed to add column %s: %v", column, err)
 		return
 	}
 	global.Logger.Infof("schema compatibility: added missing column %s", column)
@@ -392,11 +409,11 @@ func Migrate(version uint) {
 		//是true
 		is_admin := true
 		admin := &model.User{
-			Username: "admin",
-			Nickname: "Admin",
-			Status:   model.COMMON_STATUS_ENABLE,
-			IsAdmin:  &is_admin,
-			GroupId:  1,
+			Username:   "admin",
+			Nickname:   "Admin",
+			Status:     model.COMMON_STATUS_ENABLE,
+			IsAdmin:    &is_admin,
+			GroupId:    1,
 			MaxDevices: -1,
 		}
 

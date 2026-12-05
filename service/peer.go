@@ -34,29 +34,21 @@ func (ps *PeerService) FindByUserIdAndUuid(uuid string, userId uint) *model.Peer
 
 // UuidBindUserId 绑定用户id
 func (ps *PeerService) UuidBindUserId(deviceId string, uuid string, userId uint) {
-	peer := ps.FindByUuid(uuid)
-	// 如果存在则更新
-	if peer.RowId > 0 {
-		peer.UserId = userId
-		ps.Update(peer)
-	} else {
-		// 不存在则创建
-		/*if deviceId != "" {
-			DB.Create(&model.Peer{
-				Id:     deviceId,
-				Uuid:   uuid,
-				UserId: userId,
-			})
-		}*/
-	}
+	setFirstPeerOwner(DB.Model(&model.Peer{}).Where("uuid = ?", uuid), userId)
 }
 
 // UuidUnbindUserId 解绑用户id, 用于用户注销
 func (ps *PeerService) UuidUnbindUserId(uuid string, userId uint) {
-	peer := ps.FindByUserIdAndUuid(uuid, userId)
-	if peer.RowId > 0 {
-		DB.Model(peer).Update("user_id", 0)
+	setFirstPeerOwner(DB.Model(&model.Peer{}).Where("uuid = ? AND user_id = ?", uuid, userId), 0)
+}
+
+func setFirstPeerOwner(peers *gorm.DB, userID uint) error {
+	var peer model.Peer
+	err := peers.Session(&gorm.Session{}).Select("row_id").Order("row_id").Limit(1).Find(&peer).Error
+	if err != nil || peer.RowId == 0 {
+		return err
 	}
+	return peers.Where("row_id = ?", peer.RowId).Update("user_id", userID).Error
 }
 
 // EraseUserId 清除用户id, 用于用户删除

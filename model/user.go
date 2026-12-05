@@ -5,14 +5,15 @@ type User struct {
 	Username string `json:"username" gorm:"default:'';not null;uniqueIndex"`
 	Email    string `json:"email" gorm:"default:'';not null;index"`
 	// Email	string     	`json:"email" `
-	Password string     `json:"-" gorm:"default:'';not null;"`
-	Nickname string     `json:"nickname" gorm:"default:'';not null;"`
-	Avatar   string     `json:"avatar" gorm:"default:'';not null;"`
-	GroupId  uint       `json:"group_id" gorm:"default:0;not null;index"`
-	IsAdmin  *bool      `json:"is_admin" gorm:"default:0;not null;"`
-	MaxDevices int      `json:"max_devices" gorm:"default:1;not null;"`
-	Status   StatusCode `json:"status" gorm:"default:1;not null;"`
-	Remark   string     `json:"remark" gorm:"default:'';not null;"`
+	Password   string     `json:"-" gorm:"default:'';not null;"`
+	Nickname   string     `json:"nickname" gorm:"default:'';not null;"`
+	Avatar     string     `json:"avatar" gorm:"default:'';not null;"`
+	GroupId    uint       `json:"group_id" gorm:"default:0;not null;index"`
+	IsAdmin    *bool      `json:"is_admin" gorm:"default:0;not null;"`
+	MaxDevices int        `json:"max_devices" gorm:"default:1;not null;"`
+	Banned     bool       `json:"banned" gorm:"default:false;not null;index"`
+	Status     StatusCode `json:"status" gorm:"default:1;not null;"`
+	Remark     string     `json:"remark" gorm:"default:'';not null;"`
 	TimeModel
 }
 

@@ -64,7 +64,11 @@ func (co *Config) AdminConfig(c *gin.Context) {
 	u := &model.User{}
 	token := c.GetHeader("api-token")
 	if token != "" {
-		u, _ = service.AllService.UserService.InfoByAccessToken(token)
+		var session *model.UserToken
+		u, session = service.AllService.UserService.InfoByAccessToken(token)
+		if session.SessionKind != model.SessionKindWebAdmin {
+			u = &model.User{}
+		}
 		if !service.AllService.UserService.CheckUserEnable(u) {
 			u.Id = 0
 		}
