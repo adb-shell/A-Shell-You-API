@@ -16,7 +16,6 @@ import (
 	"time"
 
 	"github.com/lejianwen/rustdesk-api/v2/model"
-	"gorm.io/gorm"
 )
 
 var ErrUnauthorized = errors.New("Unauthorized")
@@ -114,50 +113,4 @@ func VerifyDeviceProof(request *http.Request, body []byte, token string) (*Devic
 		return nil, ErrUnauthorized
 	}
 	return &DeviceProof{fingerprint: fingerprint}, nil
-}
-
-func (us *UserService) CreateDeviceActivation(userID uint, fingerprint string) (string, error) {
-	bytes, err := hex.DecodeString(fingerprint)
-	if err != nil || len(bytes) != 32 {
-		return "", errors.New("InvalidDeviceFingerprint")
-	}
-	fingerprint = hex.EncodeToString(bytes)
-	code, err := randomSecret()
-	if err != nil {
-		return "", err
-	}
-	err = DB.Transaction(func(tx *gorm.DB) error {
-		if err := lockLoginAccount(tx, userID); err != nil {
-			return err
-		}
-		var user model.User
-		if err := tx.First(&user, userID).Error; err != nil {
-			return err
-		}
-		if user.Banned {
-			return ErrAccountBanned
-		}
-		if err := tx.Where("user_id = ? AND key_fingerprint = ?", userID, fingerprint).
-			Delete(&model.DeviceActivation{}).Error; err != nil {
-			return err
-		}
-		return tx.Create(&model.DeviceActivation{UserId: userID, KeyFingerprint: fingerprint,
-			CodeHash: digestHex([]byte(code)), ExpiresAt: time.Now().Add(10 * time.Minute).Unix()}).Error
-	})
-	return code, err
-}
-
-func consumeDeviceActivation(tx *gorm.DB, userID uint, fingerprint, code string) error {
-	if code == "" {
-		return errors.New("DeviceActivationRequired")
-	}
-	result := tx.Where("user_id = ? AND key_fingerprint = ? AND code_hash = ? AND expires_at >= ?",
-		userID, fingerprint, digestHex([]byte(code)), time.Now().Unix()).Delete(&model.DeviceActivation{})
-	if result.Error != nil {
-		return result.Error
-	}
-	if result.RowsAffected != 1 {
-		return errors.New("DeviceActivationInvalid")
-	}
-	return nil
 }

@@ -7,17 +7,15 @@ import (
 	"time"
 
 	"github.com/lejianwen/rustdesk-api/v2/model"
+	"github.com/lejianwen/rustdesk-api/v2/model/custom_types"
+	"github.com/lejianwen/rustdesk-api/v2/utils"
 )
 
 func TestClonedUUIDAndIPCannotReplaceDeviceKey(t *testing.T) {
 	us, user := setupLoginTest(t, 1)
 	original := loginOK(t, us, user, pcLogin("cloned"))
 	proof := &DeviceProof{fingerprint: digestHex([]byte("another TPM"))}
-	code, err := us.CreateDeviceActivation(user.Id, proof.fingerprint)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := us.Login(user, pcLogin("cloned"), DeviceLogin{Proof: proof, ActivationCode: code}); err == nil || err.Error() != "DeviceKeyMismatch" {
+	if _, err := us.Login(user, pcLogin("cloned"), DeviceLogin{Proof: proof, ActivationCode: "ignored-legacy-code"}); err == nil || err.Error() != "DeviceKeyMismatch" {
 		t.Fatalf("clone: %v", err)
 	}
 	if _, _, err := us.AuthenticateDevice(original.Token, proof, "cloned", "pc"); err == nil {
@@ -34,39 +32,166 @@ func TestClonedUUIDAndIPCannotReplaceDeviceKey(t *testing.T) {
 	}
 }
 
-func TestActivationBoundToAccountAndKeyAndPreservesBinding(t *testing.T) {
+func TestAutomaticEnrollmentPreservesLegacyBinding(t *testing.T) {
 	us, user := setupLoginTest(t, 1)
-	old := &model.UserDevice{UserId: user.Id, Uuid: "existing", Status: model.UserDeviceStatusBound}
+	old := &model.UserDevice{UserId: user.Id, Uuid: "existing", Status: model.UserDeviceStatusBound,
+		FirstLoginAt: custom_types.AutoTime(time.Now().Add(-time.Hour))}
 	if err := DB.Create(old).Error; err != nil {
 		t.Fatal(err)
 	}
 	proof := &DeviceProof{fingerprint: digestHex([]byte("existing"))}
-	if _, err := us.Login(user, pcLogin("existing"), DeviceLogin{Proof: proof}); err == nil || err.Error() != "DeviceActivationRequired" {
-		t.Fatalf("enrollment without code: %v", err)
-	}
-	code, err := us.CreateDeviceActivation(user.Id, proof.fingerprint)
+	token, err := us.Login(user, pcLogin("existing"), DeviceLogin{Proof: proof})
 	if err != nil {
 		t.Fatal(err)
 	}
 	wrong := &DeviceProof{fingerprint: digestHex([]byte("wrong"))}
-	if _, err := us.Login(user, pcLogin("existing"), DeviceLogin{Proof: wrong, ActivationCode: code}); err == nil {
-		t.Fatal("activation not bound to fingerprint")
-	}
-	token, err := us.Login(user, pcLogin("existing"), DeviceLogin{Proof: proof, ActivationCode: code})
-	if err != nil {
-		t.Fatal(err)
+	if _, err := us.Login(user, pcLogin("existing"), DeviceLogin{Proof: wrong, ActivationCode: "ignored-legacy-code"}); err == nil || err.Error() != "DeviceKeyMismatch" {
+		t.Fatalf("bound identity replaced: %v", err)
 	}
 	var binding model.UserDevice
-	if err := DB.First(&binding, old.Id).Error; err != nil || binding.KeyFingerprint != proof.fingerprint {
+	if err := DB.First(&binding, old.Id).Error; err != nil || binding.KeyFingerprint != proof.fingerprint || binding.Uuid != old.Uuid ||
+		time.Time(binding.FirstLoginAt).Unix() != time.Time(old.FirstLoginAt).Unix() {
 		t.Fatalf("binding not retained: %v", err)
 	}
 	if err := us.UnbindUserDevice(&binding); err != nil {
 		t.Fatal(err)
 	}
 	checkDeviceToken(t, us, token, false)
-	if _, err := us.Login(user, pcLogin("existing"), DeviceLogin{Proof: proof, ActivationCode: code}); err == nil || err.Error() != "DeviceActivationInvalid" {
-		t.Fatalf("activation reused after unbind: %v", err)
+	rebound, err := us.Login(user, pcLogin("existing"), DeviceLogin{Proof: proof})
+	if err != nil {
+		t.Fatalf("automatic rebind: %v", err)
 	}
+	checkDeviceToken(t, us, rebound, true)
+	checkDeviceToken(t, us, token, false)
+	var count int64
+	DB.Model(&model.UserDevice{}).Where("user_id = ?", user.Id).Count(&count)
+	if count != 1 {
+		t.Fatalf("legacy binding duplicated: %d", count)
+	}
+	var codes int64
+	DB.Model(&model.DeviceActivation{}).Count(&codes)
+	if codes != 0 {
+		t.Fatal("automatic enrollment created activation codes")
+	}
+	if _, err := us.Login(user, pcLogin("second"), DeviceLogin{Proof: wrong, ActivationCode: "ignored-legacy-code"}); err == nil || err.Error() != "DeviceLimitExceeded" {
+		t.Fatalf("legacy field bypassed quota: %v", err)
+	}
+}
+
+func TestConcurrentFirstEnrollmentWithClonedUUIDAndIP(t *testing.T) {
+	for _, legacy := range []bool{false, true} {
+		t.Run(fmt.Sprint("legacy=", legacy), func(t *testing.T) {
+			us, user := setupLoginTest(t, 1)
+			if legacy {
+				if err := DB.Create(&model.UserDevice{UserId: user.Id, Uuid: "cloned", Status: model.UserDeviceStatusBound}).Error; err != nil {
+					t.Fatal(err)
+				}
+			}
+			type result struct {
+				token *model.UserToken
+				err   error
+			}
+			start, results := make(chan struct{}), make(chan result, 8)
+			for i := 0; i < 8; i++ {
+				go func(i int) {
+					<-start
+					proof := &DeviceProof{fingerprint: digestHex([]byte(fmt.Sprint("key-", i)))}
+					token, err := us.Login(user, pcLogin("cloned"), DeviceLogin{Proof: proof})
+					results <- result{token, err}
+				}(i)
+			}
+			close(start)
+			successes := 0
+			for i := 0; i < 8; i++ {
+				r := <-results
+				if r.err == nil {
+					successes++
+					checkDeviceToken(t, us, r.token, true)
+				} else if r.err.Error() != "DeviceKeyMismatch" {
+					t.Error(r.err)
+				}
+			}
+			if successes != 1 {
+				t.Fatalf("cloned identity enrolled %d keys", successes)
+			}
+			var bound, sessions int64
+			DB.Model(&model.UserDevice{}).Where("user_id = ? AND status = ?", user.Id, model.UserDeviceStatusBound).Count(&bound)
+			deviceSessions(DB, user.Id).Count(&sessions)
+			if bound != 1 || sessions != 1 {
+				t.Fatalf("bound=%d sessions=%d", bound, sessions)
+			}
+		})
+	}
+}
+
+func TestConcurrentAutomaticEnrollmentRespectsDeviceLimit(t *testing.T) {
+	for _, limit := range []int{1, 2} {
+		t.Run(fmt.Sprint(limit), func(t *testing.T) {
+			us, user := setupLoginTest(t, limit)
+			start, results := make(chan struct{}), make(chan error, 6)
+			for i := 0; i < 6; i++ {
+				go func(i int) {
+					<-start
+					_, err := testLogin(us, user, pcLogin(fmt.Sprint("pc-", i)))
+					results <- err
+				}(i)
+			}
+			close(start)
+			successes := 0
+			for i := 0; i < 6; i++ {
+				if err := <-results; err == nil {
+					successes++
+				} else if err.Error() != "DeviceLimitExceeded" {
+					t.Error(err)
+				}
+			}
+			if successes != limit {
+				t.Fatalf("enrolled=%d limit=%d", successes, limit)
+			}
+			var bound, sessions int64
+			DB.Model(&model.UserDevice{}).Where("user_id = ? AND status = ?", user.Id, model.UserDeviceStatusBound).Count(&bound)
+			deviceSessions(DB, user.Id).Count(&sessions)
+			if bound != int64(limit) || sessions != int64(limit) {
+				t.Fatalf("bound=%d sessions=%d", bound, sessions)
+			}
+		})
+	}
+}
+
+func TestAutomaticEnrollmentRequiresPasswordAndProof(t *testing.T) {
+	us, user := setupLoginTest(t, 1)
+	password, err := utils.EncryptPassword("synthetic-correct-password")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := DB.Model(user).Update("password", password).Error; err != nil {
+		t.Fatal(err)
+	}
+	proof := &DeviceProof{fingerprint: digestHex([]byte("synthetic-device"))}
+	wrong := us.InfoByUsernamePassword(user.Username, "wrong-password")
+	if wrong.Id != 0 {
+		t.Fatal("incorrect password authenticated")
+	}
+	if _, err := us.Login(wrong, pcLogin("pc"), DeviceLogin{Proof: proof}); err == nil {
+		t.Fatal("unauthenticated identity enrolled")
+	}
+	verified := us.InfoByUsernamePassword(user.Username, "synthetic-correct-password")
+	if verified.Id != user.Id {
+		t.Fatal("correct credentials rejected")
+	}
+	if _, err := us.Login(verified, pcLogin("pc")); err == nil || err.Error() != "DeviceProofRequired" {
+		t.Fatalf("unsigned enrollment: %v", err)
+	}
+	var count int64
+	DB.Model(&model.UserDevice{}).Count(&count)
+	if count != 0 {
+		t.Fatal("failed authentication consumed a device slot")
+	}
+	token, err := us.Login(verified, pcLogin("pc"), DeviceLogin{Proof: proof, ActivationCode: "ignored-legacy-field"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkDeviceToken(t, us, token, true)
 }
 
 func TestOnlineOverageCommitsBanAndRevocation(t *testing.T) {

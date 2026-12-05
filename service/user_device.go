@@ -75,11 +75,9 @@ func (us *UserService) ensureUserDeviceBinding(tx *gorm.DB, userID uint, limit i
 		device.KeyFingerprint != auth.Proof.fingerprint {
 		return errors.New("DeviceKeyMismatch")
 	}
-	if device.KeyFingerprint == "" || device.Status != model.UserDeviceStatusBound {
-		if err := consumeDeviceActivation(tx, userID, auth.Proof.fingerprint, auth.ActivationCode); err != nil {
-			return err
-		}
-	}
+	// Credentials and proof were verified before this account-locked transaction.
+	// Enroll a new/unbound device automatically, but never replace a bound key.
+	// Legacy bound rows without a key keep their ID, UUID and first-login time.
 	var otherKey int64
 	if err := tx.Model(&model.UserDevice{}).Where("user_id = ? AND uuid <> ? AND key_fingerprint = ? AND status = ?",
 		userID, uuid, auth.Proof.fingerprint, model.UserDeviceStatusBound).Count(&otherKey).Error; err != nil {

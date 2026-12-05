@@ -53,12 +53,7 @@ func testLogin(us *UserService, user *model.User, entry *model.LoginLog) (*model
 		return us.Login(user, entry)
 	}
 	fingerprint := digestHex([]byte(entry.Uuid))
-	code := uuid.NewString()
-	if err := DB.Create(&model.DeviceActivation{UserId: user.Id, KeyFingerprint: fingerprint,
-		CodeHash: digestHex([]byte(code)), ExpiresAt: time.Now().Add(time.Minute).Unix()}).Error; err != nil {
-		return nil, err
-	}
-	return us.Login(user, entry, DeviceLogin{Proof: &DeviceProof{fingerprint: fingerprint}, ActivationCode: code})
+	return us.Login(user, entry, DeviceLogin{Proof: &DeviceProof{fingerprint: fingerprint}})
 }
 
 func loginOK(t *testing.T, us *UserService, user *model.User, entry *model.LoginLog) *model.UserToken {

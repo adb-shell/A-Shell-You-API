@@ -92,19 +92,7 @@ func (s *AccountSecurity) List(c *gin.Context) {
 }
 
 func (s *AccountSecurity) Activation(c *gin.Context) {
-	var form struct {
-		UserId      uint   `json:"user_id" binding:"required"`
-		Fingerprint string `json:"fingerprint" binding:"required"`
-	}
-	if c.ShouldBindJSON(&form) != nil {
-		response.Fail(c, 101, "参数错误")
-		return
-	}
-	code, err := service.AllService.UserService.CreateDeviceActivation(form.UserId, strings.TrimSpace(form.Fingerprint))
-	if err != nil {
-		response.Fail(c, 101, err.Error())
-		return
-	}
 	c.Header("Cache-Control", "no-store")
-	response.Success(c, gin.H{"activation_code": code, "expires_in": 600})
+	// Keep a clear response for cached older consoles; no new codes are issued.
+	response.Fail(c, 101, "当前版本已使用账号密码自动绑定设备，无需激活码")
 }

@@ -110,7 +110,7 @@ func lockLoginAccount(tx *gorm.DB, userID uint) error {
 // Login 登录
 type DeviceLogin struct {
 	Proof          *DeviceProof
-	ActivationCode string
+	ActivationCode string // Deprecated compatibility field; grants no enrollment authority.
 }
 
 func (us *UserService) Login(u *model.User, llog *model.LoginLog, deviceAuth ...DeviceLogin) (*model.UserToken, error) {
