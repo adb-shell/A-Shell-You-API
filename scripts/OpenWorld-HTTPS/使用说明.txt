@@ -1,0 +1,147 @@
+OpenWorld API：宝塔 Nginx + IP/域名 HTTPS 一键脚本（v5 续签等待修复）
+生成日期：2026-12-05（Asia/Tokyo）
+
+适用服务器
+公网 IP：运行时手动填写或自动识别，不再固定为某个服务器地址。
+API 后端：http://127.0.0.1:10054
+宝塔的软件商店已安装 Nginx；Linux 运行 systemd；Docker 可用。
+需要 curl、openssl（支持 x509 -checkip）、python3、flock、ss。
+此脚本单独交付，不修改客户端/API/WEB 仓库或 Git 分支。
+
+v5 修复说明
+Certbot 5.10 在非交互 renew（含 dry-run）中默认随机等待1～480秒，Docker运行也会触发。
+初次部署的续签模拟测试和生成的自动续签命令均增加 --no-random-sleep-on-renew。
+初次模拟测试增加详细进度和日志路径；systemd定时器仍保留 RandomizedDelaySec=20min 错峰。
+该参数只关闭内部随机等待，不跳过测试、证书校验或真正续签；网络/CA处理仍可能需要时间。
+旧版已运行到 Processing renewal/...conf 时，先不要中断或并发重跑，可另开终端执行：
+  tail -n 60 /www/ashell/https/logs/letsencrypt.log
+如有 Non-interactive renewal: random delay of ... seconds，是Certbot正常等待。
+需等脚本输出“配置完成”，再检查自动续签定时器；证书签发成功不代表定时器已经安装。
+已经运行中的旧脚本不会因本地下载文件更新而改变；本轮成功完成时无需中断再跑。
+升级v5应等当前脚本结束后再上传和执行；不删除已有证书，不使用强制重新签发参数。
+源码依据：https://github.com/certbot/certbot/blob/v5.10.0/certbot/src/certbot/_internal/renewal.py
+
+v4 修复说明
+Nginx 重载是异步操作。脚本在 HTTP 验证文件和 HTTPS API 检查处增加最多10次重试，
+每次连接超时2秒、总超时4秒、间隔1秒；必须收到200，验证文件还必须内容完全一致。
+不会跳过 HTTPS 证书验证，持续404/错误页面/证书错误仍停止并回滚。
+失败阶段、HTTP状态、curl退出码、目录权限保存在本次备份目录 readiness-diagnostic.txt，
+当时生成的脚本站点另存 failed-site.conf；不导出其他站点配置或私钥。
+该修复处理重载生效延迟，不能保证解决站点冲突或权限导致的持续404。
+若出现“操作未完成”但随后 nginx -t 成功，那是回滚后检查通过，不是部署成功。
+日志未到“申请正式证书”前的404，发生在本机 HTTP 文件预检查阶段。
+
+怎么运行
+1. 在服务器安全组和宝塔防火墙放行 TCP 80、443。
+2. 在宝塔「文件」中将 openworld-api-https.sh 上传至 /root/。
+3. 在宝塔终端以 root 执行：
+   bash /root/openworld-api-https.sh
+   屏幕显示：
+     1. IP配置API
+     2. 域名配置API
+   输入 1：脚本显示探测到的公网 IPv4，可手动输入服务器 IP；
+           不输入直接回车，使用自动识别结果。无法识别时必须手动填写。
+   输入 2：输入域名后回车。空值或纯空格无效，会继续要求输入域名。
+           只填域名，不加 https://、端口、路径或通配符。
+   菜单本身留空或输入非 1/2 内容无效；Ctrl+C 可退出，EOF 不会开始部署。
+   域名 A 记录必须指向当前服务器的单个公网 IPv4；本脚本按 IPv4 部署，勿配置 AAAA。
+   Cloudflare 等 DNS 服务请选择“仅 DNS 解析”，关闭 CDN/橙云代理。
+4. 输入证书联系邮箱。脚本会注册/使用 Let's Encrypt ACME 账号，接受其服务条款。
+   可提前传入邮箱：ACME_EMAIL=你的真实邮箱 bash /root/openworld-api-https.sh
+5. 成功后从你的电脑访问脚本输出的后台地址。IP 模式为
+   https://你选定的公网IP/_admin/，域名模式为 https://你的域名/_admin/ 。
+   不得忽略证书错误。
+
+公网 IP 自动识别
+通过 https://api.ipify.org 与 https://checkip.amazonaws.com 两个 HTTPS 服务查询。
+只有两者返回相同且有效的公网 IPv4 时才作为默认值；不会使用内网地址或旧固定 IP。
+特殊 NAT、多出口环境的公网出口可能与入站地址不同，IP 模式请手动填写真正的入站公网 IP。
+域名模式有探测结果时核对 DNS；探测失败时检查单个公网 A 记录，并由 ACME 公网文件验证
+确认域名能到达当前 Nginx。若探测结果与域名 A 记录冲突则停止，需核对解析或单独适配 NAT。
+
+保留的命令行方式（跳过菜单）
+bash /root/openworld-api-https.sh --ip 你的公网IPv4
+bash /root/openworld-api-https.sh --domain rd.example.com
+非交互执行时还须通过 ACME_EMAIL 提供邮箱。
+
+同一个域名同时用于 ID、中继、API
+可以。例如客户端填写：
+ID 服务器：rd.example.com:10056
+中继服务器：rd.example.com:10057
+API 服务器：https://rd.example.com
+公钥：保持现有值。
+ID/中继使用专用 TCP/UDP 协议，不是普通 HTTP，地址前不添加 http:// 或 https://。
+只有 API 的 443 端口进入 Nginx HTTPS 反代；ID/中继继续使用 Docker 原有端口。
+DNS 仅把域名解析为 IP，不会强制所有端口都使用 HTTPS。
+如需把 hbbs 对外通告的中继地址也改为域名，可另将其 -r 参数改为
+rd.example.com:10057；本脚本不会修改这个参数，原 IP 通告仍可工作。
+
+脚本管理单个 API HTTPS 入口。若已运行旧版 IP 脚本，再以 --domain 运行，
+会将该脚本管理的 API HTTPS 入口切换为域名，不同时保留原 IP HTTPS 入口。
+切换期间 API HTTPS 可能短暂不可用；原 10054、ID/中继、数据库保持不变。
+
+会做什么
+- 检查本机 API、Nginx、端口、既有站点和系统依赖。
+- 固定使用官方 certbot/certbot:v5.10.0 的已校验多架构镜像摘要。
+- 用 Nginx 的 HTTP-01 文件验证申请受信任的 Let's Encrypt 证书。
+- IP 模式使用短期 IP 证书；域名模式使用域名证书和对应的主机名校验。
+- 菜单校验空输入、IP/域名格式；IP 留空使用识别结果，域名留空必须重新填写。
+- 域名模式检查格式、A/AAAA 解析；拒绝内网、多 A 记录、AAAA，以及与已识别公网 IP 冲突的解析。
+- 配置 HTTPS 443 到本机 10054 的代理，保留请求路径/认证头，不缓存 API。
+- 对新增的 HTTP 80 入口重定向到 HTTPS，ACME 验证路径除外。
+- 用测试 CA 验证续签，然后设置 systemd timer 每 12 小时检查一次。
+- 续签检查成功后验证并重载 Nginx，再验证证书和 API。
+- 已有同名域名/IP 站点、其他 443 配置或非 Nginx 端口占用时停止，不覆盖它们。
+  本版保守拒绝其他已有 443 站点；如需共存，应依据现有配置单独适配。
+- 修改前备份本脚本管理的配置，失败时尝试恢复；证书/ACME 账号保留以便重试。
+- 同一脚本可以重复运行，不强制重复签发尚未到续签时间的证书。
+
+不会做什么
+- 不拉取或更新 tunneluser/tunnel-api，不修改 Docker Compose。
+- 不改 /www/ashell/api-data，不修改 SQLite、账号或设备绑定。
+- 不重启 hbbs/hbbr，不改 10055—10059 端口或服务器公钥。
+- 不修改防火墙、安全组或客户端内置 API 地址。
+- 不关闭目前公网的 10054 端口；HTTPS 和新版客户端就绪后再单独收紧。
+
+管理路径
+Nginx 站点：/www/server/panel/vhost/nginx/00-openworld-api-https.conf
+ACME 校验目录：/www/wwwroot/openworld-api-acme
+证书、续签脚本、日志、备份：/www/ashell/https
+续签服务：openworld-api-cert-renew.service
+续签计时器：openworld-api-cert-renew.timer
+
+这是直接添加到宝塔 Nginx 加载目录的独立配置，不写宝塔站点数据库，
+因此可能不会出现在宝塔「网站」列表中。可以通过宝塔「文件」查看该配置。
+证书由本脚本的 systemd timer 管理，不要再为同一配置重复建立宝塔 SSL 任务。
+IP 证书有效期 160 小时；域名证书按 CA 实际签发有效期管理。
+两种模式都需要持续保留 TCP80 文件验证和续签任务。
+
+查看状态/日志
+systemctl list-timers openworld-api-cert-renew.timer
+journalctl -u openworld-api-cert-renew.service -n 80 --no-pager
+手动执行一次续签检查：
+systemctl start openworld-api-cert-renew.service
+
+验证范围
+v5 已核对 Certbot 5.10.0 官方源码的随机等待开关；本地检查主脚本和生成续签脚本语法。
+v4 的10项隔离就绪/失败场景通过；v5仅调整续签参数和提示，不改变v4 HTTP等待逻辑。
+v3 已通过 Bash/嵌入 Python/续签脚本语法和帮助命令检查；26 个隔离场景覆盖
+15 项菜单输入/EOF/回车默认/域名必填行为、5 项公网 IP 识别结果、6 项 DNS 校验。
+此前 v2 的站点冲突和 IP/域名 HTTP/HTTPS 配置生成检查仍保留；此次未更改这些配置模板。
+公网 IP 与 DNS 场景均使用模拟结果，不访问生产服务器，不代表实际网络已配置完成。
+用户提供的v4执行日志已显示正式IP证书签发成功、IP匹配、HTTPS本机检查通过，
+但停在续签模拟测试，尚无定时器安装完成的证据。本助手未直接访问或操作该服务器。
+脚本成功时的本机 TLS 检查
+不代表云安全组已放行公网443，所以仍需从你的电脑访问后台验证。
+
+后续上线
+2026-12-05 客户端test/214e91b的Windows与Android构建已成功，Android/PC_1已内置新HTTPS地址；
+PC_2仍保留用户占位配置。服务器HTTPS/自动续签实际验证成功后，再安排API/客户端配套升级和设备激活。
+此脚本不更新API容器或客户端。
+
+官方参考
+https://letsencrypt.org/2026/03/11/shorter-certs-certbot
+https://eff-certbot.readthedocs.io/en/stable/install.html
+https://eff-certbot.readthedocs.io/en/stable/using.html
+https://github.com/certbot/certbot/releases/tag/v5.10.0
+https://rustdesk.com/docs/en/self-host/client-configuration/
