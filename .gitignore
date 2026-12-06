@@ -6,3 +6,4 @@ go.sum
 resources/admin
 release
 data/rustdeskapi.db
+scripts/OpenWorld-HTTPS/openworld-api-https-*.log

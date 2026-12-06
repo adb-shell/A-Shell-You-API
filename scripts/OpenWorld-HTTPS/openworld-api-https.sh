@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # OpenWorld API HTTPS managed v1
-# Script interface v5: disable Certbot's hidden renewal sleep; keep timer jitter.
+# Script interface v6: site takeover, rollback and per-run logs beside this script.
 # Target: BaoTa host Nginx + existing Docker API. Does not update API containers.
 set -Eeuo pipefail
 umask 077
@@ -28,12 +28,41 @@ ACME_EMAIL=${ACME_EMAIL:-}
 ARMED=0
 BACKUP=''
 DUMP=''
+CONFLICT_PLAN=''
+LOG_FILE=''
+LOG_PID=''
 STAGE='初始化'
 TIMER_ENABLED=0
 TIMER_ACTIVE=0
 
 say() { printf '\n[OpenWorld] %s\n' "$*"; }
 die() { printf '\n[ERROR] %s\n' "$*" >&2; exit 1; }
+# BEGIN RUN LOG HELPERS
+start_run_log() {
+    local script_dir
+    command -v tee >/dev/null || die '缺少 tee，无法保存运行日志。'
+    script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P) \
+        || die '无法确定脚本所在目录。'
+    LOG_FILE=$(mktemp "$script_dir/openworld-api-https-$(date +%Y%m%d-%H%M%S)-XXXXXX.log") \
+        || die "脚本目录无法写入日志：$script_dir；请将脚本放到可写目录后重试。"
+    chmod 600 "$LOG_FILE"
+    exec 7>&1 8>&2
+    exec > >(trap '' INT TERM; tee -a "$LOG_FILE") 2>&1
+    LOG_PID=$!
+    say "本次运行日志：$LOG_FILE"
+    printf '[OpenWorld] 开始时间：%s\n' "$(date -Is)"
+}
+finish_run_log() {
+    local status=$1
+    if [[ -n $LOG_PID ]]; then
+        printf '\n[OpenWorld] 运行结束：%s；阶段：%s；退出码：%s\n日志：%s\n' \
+            "$(date -Is)" "$STAGE" "$status" "$LOG_FILE"
+        exec 1>&7 2>&8
+        wait "$LOG_PID" || printf '[OpenWorld] 日志写入异常，请检查磁盘空间及日志文件。\n' >&2
+        exec 7>&- 8>&-
+    fi
+}
+# END RUN LOG HELPERS
 # BEGIN TARGET INPUT HELPERS
 trim_input() {
     local value=$1
@@ -166,6 +195,321 @@ wait_http_ready() {
     return 1
 }
 # END READINESS HELPERS
+# BEGIN SITE CONFLICT HELPERS
+interactive_input() { [[ -t 0 ]]; }
+confirm_site_override() {
+    local choice
+    printf '\n上述站点正在使用本次 API 入口。选择覆盖后，将先备份，再按清单调整配置。\n'
+    printf '网站文件和原证书保留；停用的旧入口将由 OpenWorld API 接管。\n'
+    printf '  1. 清理并覆盖既有站点并继续配置\n  2. 停止脚本\n'
+    interactive_input || die '站点覆盖需要交互确认；未修改既有站点，请在终端重新执行。'
+    while true; do
+        read -r -p '请输入 1 或 2（回车停止）：' choice || die '输入已结束，未修改既有站点。'
+        choice=$(trim_input "$choice")
+        case $choice in
+            1) say '已选择 1：备份并覆盖上述冲突配置，然后继续。'; return 0 ;;
+            2|'') die '已选择停止，未修改既有站点。' ;;
+            *) printf '选择无效：只有输入 1 才会覆盖；输入 2 或回车停止。\n' ;;
+        esac
+    done
+}
+site_conflicts() {
+    python3 - "$1" "$DUMP" "$SITE" "$PUBLIC_HOST" "$MODE" "$CONFLICT_PLAN" "$BACKUP" <<'SITE_PY'
+import hashlib, json, os, pathlib, re, shutil, stat, sys, tempfile
+
+action, dump, managed, host, mode, plan_path, backup = sys.argv[1:]
+managed = pathlib.Path(managed).absolute()
+root = managed.parent
+marker = '# OpenWorld API HTTPS managed v1'
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+def safe_file(path):
+    path = pathlib.Path(path)
+    return (root.resolve() == root and path.absolute() == path and
+            path.resolve() == path and root in path.parents and
+            path.suffix == '.conf' and path.is_file() and
+            stat.S_ISREG(path.stat().st_mode) and path.stat().st_nlink == 1)
+
+def tokens(text):
+    result, i = [], 0
+    while i < len(text):
+        if text[i].isspace():
+            i += 1
+            continue
+        if text[i] == '#':
+            end = text.find('\n', i)
+            i = len(text) if end < 0 else end + 1
+            continue
+        start = i
+        if text[i] in '{};':
+            result.append((text[i], i, i + 1, True))
+            i += 1
+            continue
+        value, quote = '', None
+        while i < len(text):
+            c = text[i]
+            if c == '\\' and i + 1 < len(text):
+                value += text[i + 1]
+                i += 2
+            elif quote:
+                if c == quote:
+                    quote = None
+                else:
+                    value += c
+                i += 1
+            elif c in '\"\x27':
+                quote = c
+                i += 1
+            elif text.startswith('${', i):
+                end = text.find('}', i + 2)
+                if end < 0:
+                    raise ValueError('未闭合的 Nginx 变量')
+                value += text[i:end + 1]
+                i = end + 1
+            elif c.isspace() or c in '{};':
+                break
+            else:
+                value += c
+                i += 1
+        if quote:
+            raise ValueError('未闭合的引号')
+        result.append((value, start, i, False))
+    return result
+
+def parse(text):
+    stream, pos = tokens(text), 0
+    def group(nested=False):
+        nonlocal pos
+        nodes, head = [], []
+        while pos < len(stream):
+            token = stream[pos]
+            pos += 1
+            value, start, end, special = token
+            if special and value == '}':
+                if head or not nested:
+                    raise ValueError('无法识别的配置块边界')
+                return nodes, end
+            if special and value in (';', '{'):
+                if not head:
+                    raise ValueError('无法识别的配置指令')
+                children = None
+                if value == '{':
+                    children, end = group(True)
+                nodes.append(dict(head=head, start=head[0][1], end=end, children=children))
+                head = []
+            else:
+                head.append(token)
+        if head or nested:
+            raise ValueError('配置指令或块未结束')
+        return nodes, len(text)
+    return group()[0]
+
+def walk(nodes):
+    for node in nodes:
+        yield node
+        if node['children'] is not None:
+            yield from walk(node['children'])
+
+def args(node):
+    return [t[0] for t in node['head'][1:]]
+
+def is_name(value):
+    # Exact names take precedence over regex/wildcard names; preserve those sites.
+    return value.lower().rstrip('.') == host.lower().rstrip('.')
+
+def rewrite(text, edits):
+    previous = len(text)
+    for start, end, replacement in sorted(edits, reverse=True):
+        if not (0 <= start <= end <= previous):
+            raise ValueError('覆盖范围重叠，拒绝修改')
+        text = text[:start] + replacement + text[end:]
+        previous = start
+    return text
+
+def atomic_write(path, data, metadata):
+    fd, name = tempfile.mkstemp(prefix='.openworld-site-', dir=str(path.parent))
+    try:
+        with os.fdopen(fd, 'wb') as output:
+            output.write(data)
+            output.flush()
+            os.fsync(output.fileno())
+        os.chmod(name, stat.S_IMODE(metadata['mode']))
+        if hasattr(os, 'chown'):
+            os.chown(name, metadata['uid'], metadata['gid'])
+        os.replace(name, path)
+    finally:
+        if os.path.exists(name):
+            os.unlink(name)
+
+def inspect():
+    sections = re.split(r'^# configuration file (.+):\s*$',
+                        pathlib.Path(dump).read_text(errors='surrogateescape'), flags=re.M)
+    paths = {pathlib.Path(sections[i]).absolute() for i in range(1, len(sections), 2)}
+    if managed.exists():
+        paths.add(managed)
+    plan = dict(files=[], blocked=[])
+    for path in sorted(paths):
+        if not path.is_file():
+            raise ValueError('配置文件已消失，请重新执行：' + str(path))
+        raw = path.read_bytes()
+        text = raw.decode('utf-8', errors='surrogateescape')
+        if path == managed and marker in text.splitlines():
+            continue
+        if not re.search(r'\b(server_name|listen)\b', text) and path != managed:
+            continue
+        try:
+            nodes = parse(text)
+        except ValueError as error:
+            plan['blocked'].append(f'{path}：{error}，需人工检查此配置')
+            continue
+        edits, reasons, handled = [], [], set()
+        for node in walk(nodes):
+            if node['head'][0][0] != 'server' or node['children'] is None or len(node['head']) != 1:
+                continue
+            directives = node['children']
+            names = [n for n in directives if n['head'][0][0] == 'server_name']
+            all_names = [value for n in names for value in args(n)]
+            handled.update(n['start'] for n in names)
+            matched = any(is_name(value) for value in all_names)
+            remaining = [value for value in all_names if not is_name(value)]
+            listens = [n for n in directives if n['head'][0][0] == 'listen']
+            ports = [args(n)[0].rsplit(':', 1)[-1] for n in listens if args(n)] or ['80']
+            ports = ['80' if re.fullmatch(r'[0-9.]+', p) and '.' in p else p for p in ports]
+            if not any(p in ('80', '443') for p in ports):
+                continue
+            if matched and any(p not in ('80', '443') for p in ports):
+                plan['blocked'].append(f'{path}：同名 server 同时监听其他端口，需先拆分配置，避免中断该端口服务')
+                continue
+            if matched and not remaining:
+                edits.append([node['start'], node['end'], '# OpenWorld: original server block backed up before takeover.'])
+                reasons.append('停用同名 IP/域名的 server 块：' + ', '.join(all_names))
+                continue
+            if matched:
+                for name in names:
+                    kept = [t for t in name['head'][1:] if not is_name(t[0])]
+                    if len(kept) != len(name['head']) - 1:
+                        replacement = 'server_name ' + ' '.join(text[t[1]:t[2]] for t in kept) + ';' if kept else ''
+                        edits.append([name['start'], name['end'], replacement])
+                reasons.append('移除同名入口 ' + host + '；保留同块其他名称：' + ', '.join(remaining))
+            for listen in listens:
+                values = args(listen)
+                if not values:
+                    continue
+                address = values[0]
+                if address.startswith('[') or address.startswith('unix:'):
+                    continue
+                port = address.rsplit(':', 1)[-1]
+                if port in ('80', '443') and ':' in address and address.split(':')[0] not in ('*', '0.0.0.0'):
+                    plan['blocked'].append(f'{path}：存在指定网卡地址的 listen {address}，需先人工确认入站网卡，不能只靠修改域名保证接管')
+                if mode == 'ip' and port == '443':
+                    for token in listen['head'][2:]:
+                        if token[0] in ('default_server', 'default'):
+                            edits.append([token[1], token[2], ''])
+                            reasons.append('IP HTTPS 需接管 443 默认入口；仅取消旧 default_server，保留站点：' + ', '.join(all_names or ['未声明 server_name']))
+        for node in walk(nodes):
+            if node['head'][0][0] == 'server_name' and node['start'] not in handled and any(is_name(v) for v in args(node)):
+                plan['blocked'].append(f'{path}：同名 server_name 位于共享 include 片段，无法安全确定所属站点')
+        if path == managed:
+            names = [v for n in walk(nodes) if n['head'][0][0] == 'server_name' for v in args(n)]
+            edits = [[0, len(text), '# OpenWorld: conflicting output file backed up before takeover.\n']]
+            reasons = ['脚本目标文件被其他配置占用，将备份并替换整个文件；涉及名称：' + ', '.join(names or ['无 server_name'])]
+        if edits:
+            if not safe_file(path):
+                plan['blocked'].append(f'{path}：仅自动处理宝塔 vhost/nginx 内的普通 .conf 文件，不处理符号链接、硬链接或主配置')
+            changed = rewrite(text, edits).encode('utf-8', errors='surrogateescape')
+            plan['files'].append(dict(path=str(path), sha256=digest(raw), after_sha256=digest(changed), edits=edits, reasons=reasons))
+    pathlib.Path(plan_path).write_text(json.dumps(plan, ensure_ascii=True), encoding='utf-8')
+    if plan['files'] or plan['blocked']:
+        print('\n[OpenWorld] 检测到以下站点/入口冲突：')
+        for item in plan['files']:
+            print('配置文件：' + item['path'])
+            for reason in item['reasons']:
+                print('  - ' + reason)
+        for reason in plan['blocked']:
+            print('不可自动覆盖：' + reason)
+        return 10
+    return 0
+
+def validate():
+    plan = json.loads(pathlib.Path(plan_path).read_text(encoding='utf-8'))
+    if plan['blocked']:
+        raise ValueError('存在上述不可自动覆盖的配置，尚未修改既有站点；请先处理后重试')
+    for item in plan['files']:
+        path = pathlib.Path(item['path'])
+        if not safe_file(path) or digest(path.read_bytes()) != item['sha256']:
+            raise ValueError('配置已变化，未执行覆盖，请重试：' + str(path))
+    return plan
+
+def apply():
+    plan = validate()
+    if not plan['files']:
+        return
+    directory = pathlib.Path(backup) / 'conflicts'
+    directory.mkdir(mode=0o700)
+    # Snapshot every file before the first mutation. The manifest also covers partial failures.
+    for index, item in enumerate(plan['files']):
+        path = pathlib.Path(item['path'])
+        if not safe_file(path) or digest(path.read_bytes()) != item['sha256']:
+            raise ValueError('配置已变化，未执行覆盖，请重试：' + str(path))
+        item['backup'] = str(directory / f'{index:03d}.conf')
+        metadata = path.stat()
+        item['metadata'] = dict(mode=metadata.st_mode, uid=metadata.st_uid, gid=metadata.st_gid)
+        shutil.copy2(path, item['backup'])
+        if digest(pathlib.Path(item['backup']).read_bytes()) != item['sha256']:
+            raise ValueError('备份校验失败：' + str(path))
+    (directory / 'manifest.json').write_text(json.dumps(plan, ensure_ascii=True, indent=2), encoding='utf-8')
+    for item in plan['files']:
+        path = pathlib.Path(item['path'])
+        if not safe_file(path) or digest(path.read_bytes()) != item['sha256']:
+            raise ValueError('确认后配置已变化，正在恢复：' + str(path))
+        metadata = item['metadata']
+        changed = rewrite(path.read_bytes().decode('utf-8', errors='surrogateescape'), item['edits']).encode('utf-8', errors='surrogateescape')
+        if digest(changed) != item['after_sha256']:
+            raise ValueError('覆盖计划校验失败：' + str(path))
+        atomic_write(path, changed, metadata)
+    print('[OpenWorld] 冲突配置已备份并调整，恢复清单：' + str(directory / 'manifest.json'))
+
+def restore():
+    manifest = pathlib.Path(backup) / 'conflicts' / 'manifest.json'
+    if not manifest.is_file():
+        return
+    failures = []
+    for item in json.loads(manifest.read_text(encoding='utf-8'))['files']:
+        path, source = pathlib.Path(item['path']), pathlib.Path(item['backup'])
+        try:
+            raw = source.read_bytes()
+            if digest(raw) != item['sha256'] or not safe_file(path):
+                raise ValueError('备份损坏或原路径不安全')
+            current = digest(path.read_bytes())
+            if current == item['sha256']:
+                continue
+            if current != item['after_sha256']:
+                raise ValueError('配置在运行期间被其他程序改动，保留现场避免覆盖')
+            atomic_write(path, raw, item['metadata'])
+        except (OSError, ValueError) as error:
+            failures.append(f'{path}：{error}；备份：{source}')
+    if failures:
+        raise ValueError('\n'.join(failures))
+    print('[OpenWorld] 本次接管的原站点配置已恢复。')
+
+try:
+    if action == 'inspect':
+        sys.exit(inspect())
+    elif action == 'apply':
+        apply()
+    elif action == 'validate':
+        validate()
+    elif action == 'restore':
+        restore()
+    else:
+        raise ValueError('未知站点处理动作')
+except (OSError, ValueError, KeyError) as error:
+    sys.exit('[ERROR] ' + str(error))
+SITE_PY
+}
+# END SITE CONFLICT HELPERS
 owned_file() {
     [[ ! -L $1 ]] || die "拒绝覆盖符号链接：$1"
     if [[ -e $1 ]]; then
@@ -180,7 +524,7 @@ atomic_install() {
     mv -f -- "$tmp" "$target"
 }
 cleanup() {
-    local status=$?
+    local status=$? restore_failed=0
     trap - EXIT INT TERM
     if (( ARMED )); then
         set +e
@@ -189,18 +533,25 @@ cleanup() {
         for target in "$SITE" "$RENEW" "$SERVICE" "$TIMER"; do
             name=$(basename "$target")
             if [[ -f "$BACKUP/$name" ]]; then
-                cp -a -- "$BACKUP/$name" "$target"
+                cp -a -- "$BACKUP/$name" "$target" || restore_failed=1
             else
-                rm -f -- "$target"
+                rm -f -- "$target" || restore_failed=1
             fi
         done
-        nginx_reload
+        site_conflicts restore || restore_failed=1
+        if (( restore_failed == 0 )); then
+            nginx_reload || printf '配置已恢复，但 Nginx 检查/重载失败，请检查上方错误与备份。\n' >&2
+        else
+            printf '原站点未能完整恢复，未重载 Nginx；请按备份清单人工恢复。\n' >&2
+        fi
         systemctl daemon-reload
         (( TIMER_ENABLED )) && systemctl enable openworld-api-cert-renew.timer
         (( TIMER_ACTIVE )) && systemctl start openworld-api-cert-renew.timer
         printf '备份保留于：%s\n证书与 ACME 账号保留，便于修复后重试。\n' "$BACKUP" >&2
     fi
     [[ -z $DUMP ]] || rm -f -- "$DUMP"
+    [[ -z $CONFLICT_PLAN ]] || rm -f -- "$CONFLICT_PLAN"
+    finish_run_log "$status"
     exit "$status"
 }
 trap cleanup EXIT
@@ -229,6 +580,7 @@ elif [[ $# != 0 ]]; then
 fi
 [[ $EUID == 0 ]] || die '请用 root 或 sudo 运行。'
 [[ $(uname -s) == Linux ]] || die '此脚本只在宝塔 Linux 服务器运行。'
+start_run_log
 for command in docker curl openssl python3 flock ss systemctl grep mktemp; do
     command -v "$command" >/dev/null || die "缺少命令：$command（请先安装，再重新运行）"
 done
@@ -293,7 +645,8 @@ docker info >/dev/null
 nginx_test
 curl --noproxy '*' -fsS --connect-timeout 5 --max-time 15 "$UPSTREAM/api/version" >/dev/null \
     || die '本机 API 10054 不可用；先恢复 API，再配置 HTTPS。'
-for target in "$SITE" "$RENEW" "$SERVICE" "$TIMER"; do owned_file "$target"; done
+[[ ! -L $SITE && ( ! -e $SITE || -f $SITE ) ]] || die "站点目标不是普通文件：$SITE"
+for target in "$RENEW" "$SERVICE" "$TIMER"; do owned_file "$target"; done
 [[ ! -L $BASE && ! -L $WEBROOT ]] || die '工作目录不能是符号链接。'
 if [[ -d $BASE ]]; then
     [[ -f $BASE/.owner ]] && grep -Fxq "$MARKER" "$BASE/.owner" \
@@ -306,28 +659,16 @@ fi
 
 # Inspect the effective config without printing other sites' configuration.
 DUMP=$(mktemp)
+CONFLICT_PLAN=$(mktemp)
 "$NGINX" -T -c "$NGINX_CONF" > "$DUMP" 2>&1
-python3 - "$DUMP" "$SITE" "$PUBLIC_HOST" <<'PY'
-import pathlib, re, sys
-dump, managed, host = sys.argv[1:]
-text = pathlib.Path(dump).read_text(errors='replace')
-sections = re.split(r'^# configuration file (.+):\s*$', text, flags=re.M)
-errors = []
-for i in range(1, len(sections), 2):
-    filename, content = sections[i], sections[i+1]
-    if filename == managed:
-        continue
-    content = re.sub(r'#[^\n]*', '', content)
-    for names in re.findall(r'\bserver_name\s+([^;]+);', content):
-        if host in [n.strip('\"\x27').lower() for n in names.split()]:
-            errors.append(f'该 IP/域名已由其他站点管理：{filename}')
-    for address in re.findall(r'\blisten\s+([^;]+);', content):
-        token = address.split()[0].strip('\"\x27')
-        if token == '443' or token.endswith(':443'):
-            errors.append(f'已有其他 443 配置：{filename}')
-if errors:
-    sys.exit('\n'.join(sorted(set(errors))) + '\n为避免覆盖既有站点，本脚本停止。请保留此提示以便调整方案。')
-PY
+if site_conflicts inspect; then
+    :
+else
+    conflict_status=$?
+    [[ $conflict_status == 10 ]] || die '无法完整检查现有站点，未修改配置。'
+    confirm_site_override
+fi
+site_conflicts validate
 for port in 80 443; do
     listeners=$(ss -H -ltnp "sport = :$port")
     if [[ -n $listeners ]] && printf '%s\n' "$listeners" | grep -v '"nginx"' >/dev/null; then
@@ -358,6 +699,9 @@ systemctl is-enabled --quiet openworld-api-cert-renew.timer && TIMER_ENABLED=1 |
 systemctl is-active --quiet openworld-api-cert-renew.timer && TIMER_ACTIVE=1 || true
 ARMED=1
 systemctl stop openworld-api-cert-renew.timer >/dev/null 2>&1 || true
+STAGE='备份并调整冲突站点'
+site_conflicts apply
+nginx_test
 
 certbot() {
     docker run --rm --network host \
