@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # OpenWorld API HTTPS managed v1
-# Script interface v6: site takeover, rollback and per-run logs beside this script.
+# Script interface v7: reversible removal, site takeover and per-run logs.
 # Target: BaoTa host Nginx + existing Docker API. Does not update API containers.
 set -Eeuo pipefail
 umask 077
@@ -10,6 +10,12 @@ SERVER_IP=''
 PUBLIC_HOST=''
 DOMAIN=''
 MODE=''
+ACTION=deploy
+RESTORE_ARMED=0
+RESTORE_PLAN=''
+RESTORE_ARCHIVE=''
+BASE_EXISTED=0
+WEBROOT_EXISTED=0
 CERT_CHECK=-checkip
 UPSTREAM=http://127.0.0.1:10054
 NGINX=/www/server/nginx/sbin/nginx
@@ -22,6 +28,7 @@ CERT_NAME=openworld-api-ip
 IMAGE=certbot/certbot@sha256:c5698da859429ccee0fcc299a8000368198222d1f9e789ab6e388b491e8ce06d
 SERVICE=/etc/systemd/system/openworld-api-cert-renew.service
 TIMER=/etc/systemd/system/openworld-api-cert-renew.timer
+STAMP=/var/lib/systemd/timers/stamp-openworld-api-cert-renew.timer
 RENEW=$BASE/renew.sh
 MARKER='OpenWorld API HTTPS managed v1'
 ACME_EMAIL=${ACME_EMAIL:-}
@@ -100,9 +107,9 @@ detect_public_ipv4() {
 }
 select_target_interactively() {
     local choice value detected
-    printf '\n请选择 API HTTPS 配置方式：\n  1. IP配置API\n  2. 域名配置API\n\n'
+    printf '\n请选择 API HTTPS 操作：\n  1. IP配置API\n  2. 域名配置API\n  3. 清除并恢复\n\n'
     while true; do
-        read -r -p '请输入 1 或 2：' choice || die '输入已结束，未开始部署。'
+        read -r -p '请输入 1、2 或 3：' choice || die '输入已结束，未开始操作。'
         choice=$(trim_input "$choice")
         case $choice in
             1)
@@ -149,7 +156,8 @@ select_target_interactively() {
                     printf '域名格式无效，请只填域名，不带 https://、端口、路径或通配符。\n'
                 done
                 ;;
-            *) printf '选择无效，请输入 1 或 2。\n' ;;
+            3) ACTION=restore; select_restore_mode; return 0 ;;
+            *) printf '选择无效，请输入 1、2 或 3。\n' ;;
         esac
     done
 }
@@ -510,6 +518,518 @@ except (OSError, ValueError, KeyError) as error:
 SITE_PY
 }
 # END SITE CONFLICT HELPERS
+# BEGIN RESTORE HELPERS
+select_restore_mode() {
+    local choice
+    printf '\n请选择要清除的当前 HTTPS 入口：\n  1. IP版\n  2. 域名版\n'
+    while true; do
+        read -r -p '请输入 1 或 2：' choice || die '输入已结束，未清除任何部署。'
+        case $(trim_input "$choice") in
+            1) MODE=ip; return 0 ;;
+            2) MODE=domain; return 0 ;;
+            *) printf '请选择 1 或 2；留空无效。\n' ;;
+        esac
+    done
+}
+confirm_restore() {
+    local choice
+    interactive_input || die '清除必须在交互终端查看清单并确认。'
+    printf '\n  1. 确认清除并恢复部署前配置\n  2. 停止脚本\n'
+    while true; do
+        read -r -p '请选择（回车停止）：' choice || die '输入已结束，未开始清除。'
+        case $(trim_input "$choice") in
+            1) return 0 ;;
+            2|'') die '已停止，未开始清除。' ;;
+            *) printf '请输入 1 或 2。\n' ;;
+        esac
+    done
+}
+# One embedded engine keeps the distributed script self-contained. Never source
+# deployment records or execute their contents; all paths and hashes are checked.
+restore_state() {
+    PYTHONIOENCODING=utf-8 python3 - "$1" "$MODE" "$SITE" "$BASE" "$WEBROOT" "$SERVICE" "$TIMER" \
+        "$RESTORE_PLAN" "$RESTORE_ARCHIVE" "$BACKUP" "$PUBLIC_HOST" \
+        "$BASE_EXISTED" "$WEBROOT_EXISTED" "$DUMP" "$STAMP" <<'RESTORE_PY'
+import base64, hashlib, json, os, pathlib, re, shutil, stat, sys, tempfile, time
+
+action, mode, site_s, base_s, web_s, service_s, timer_s, plan_s, archive_s, backup_s, host, base_existed, web_existed, dump_s, stamp_s = sys.argv[1:]
+site, base, web, service, timer = map(pathlib.Path, (site_s, base_s, web_s, service_s, timer_s))
+stamp = pathlib.Path(stamp_s)
+primary = (site, service, timer, stamp)
+marker = 'OpenWorld API HTTPS managed v1'
+
+def fail(message):
+    raise ValueError(message)
+
+def within(path, root):
+    try:
+        path.relative_to(root)
+        return True
+    except ValueError:
+        return False
+
+def safe_path(path):
+    if not path.is_absolute() or '..' in path.parts:
+        fail('不是规范绝对路径：' + str(path))
+    for item in (path, *path.parents):
+        if item.is_symlink():
+            fail('拒绝符号链接路径：' + str(item))
+    if path.exists() and path.is_file() and path.stat().st_nlink != 1:
+        fail('拒绝硬链接：' + str(path))
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+def xattrs(path):
+    if not hasattr(os, 'listxattr'):
+        return {}
+    return {key: base64.b64encode(os.getxattr(path, key)).decode() for key in os.listxattr(path)}
+
+def capture(path):
+    safe_path(path)
+    if not path.exists():
+        return None
+    if not path.is_file():
+        fail('不是普通文件：' + str(path))
+    st = path.stat()
+    data = path.read_bytes()
+    return dict(data=base64.b64encode(data).decode(), sha256=digest(data),
+                mode=stat.S_IMODE(st.st_mode), uid=st.st_uid, gid=st.st_gid, xattrs=xattrs(path))
+
+def content(state):
+    if state is None:
+        return b''
+    data = base64.b64decode(state['data'], validate=True)
+    if digest(data) != state['sha256']:
+        fail('恢复记录内容摘要不匹配')
+    return data
+
+def is_owned(state):
+    return state is not None and any(marker.encode() in line for line in content(state).splitlines()[:3])
+
+def save_json(path, value):
+    write(path, dict(data=base64.b64encode((json.dumps(value, ensure_ascii=False, indent=2)+'\n').encode()).decode(),
+                    mode=0o600, uid=os.getuid() if hasattr(os, 'getuid') else 0,
+                    gid=os.getgid() if hasattr(os, 'getgid') else 0), check_hash=False)
+
+def write(path, state, check_hash=True):
+    safe_path(path)
+    if state is None:
+        if path.exists():
+            path.unlink()
+        return
+    data = content(state) if check_hash else base64.b64decode(state['data'])
+    fd, name = tempfile.mkstemp(prefix=path.name+'.restore-', dir=path.parent)
+    try:
+        with os.fdopen(fd, 'wb') as out:
+            out.write(data)
+            out.flush()
+            os.fsync(out.fileno())
+        if hasattr(os, 'chown'):
+            os.chown(name, state['uid'], state['gid'])
+        os.chmod(name, state['mode'])
+        if hasattr(os, 'setxattr'):
+            for key in os.listxattr(name):
+                os.removexattr(name, key)
+            for key, value in state.get('xattrs', {}).items():
+                os.setxattr(name, key, base64.b64decode(value, validate=True))
+        os.replace(name, path)
+    finally:
+        if os.path.exists(name):
+            os.unlink(name)
+
+def tree(root, require_owner=True):
+    safe_path(root)
+    if not root.exists():
+        return None
+    if not root.is_dir() or os.path.ismount(root):
+        fail('拒绝非目录或独立挂载点：' + str(root))
+    if require_owner:
+        owner = capture(root / '.owner')
+        if owner is None or content(owner).strip() != marker.encode():
+            fail('目录缺少本脚本所有权标记：' + str(root))
+    result = {}
+    for current, dirs, files in os.walk(root, followlinks=False):
+        for path in [pathlib.Path(current)] + [pathlib.Path(current)/n for n in dirs+files]:
+            key = str(path.relative_to(root))
+            if key in result:
+                continue
+            st = path.lstat()
+            info = dict(mode=stat.S_IMODE(st.st_mode), uid=st.st_uid, gid=st.st_gid)
+            if path != root and (st.st_dev != root.stat().st_dev or os.path.ismount(path)):
+                fail('目录中存在其他挂载点：' + str(path))
+            if stat.S_ISLNK(st.st_mode):
+                # Certbot live certificates use relative links into archive/.
+                target = os.readlink(path)
+                if os.path.isabs(target) or not within(path.resolve(), root.resolve()):
+                    fail('目录包含外部符号链接：' + str(path))
+                info.update(kind='link', target=target)
+            elif stat.S_ISDIR(st.st_mode):
+                info.update(kind='dir', xattrs=xattrs(path))
+            elif stat.S_ISREG(st.st_mode) and st.st_nlink == 1:
+                info.update(kind='file', sha256=digest(path.read_bytes()), xattrs=xattrs(path))
+            else:
+                fail('目录包含硬链接或特殊文件：' + str(path))
+            result[key] = info
+    return result
+
+def validate_layout():
+    for path in (*primary, base, web):
+        safe_path(path)
+    if within(base, web) or within(web, base):
+        fail('工作目录互相包含，拒绝清除')
+    allowed = {'.owner', 'certbot', 'work', 'logs', 'backups', 'renew.sh',
+               'site.candidate', 'renew.candidate', 'service.candidate', 'timer.candidate'}
+    for p in base.iterdir():
+        if p.name not in allowed and not p.name.startswith(('readiness-body.', 'readiness-error.')):
+            fail('专用目录存在未知文件，先人工核对：' + str(p))
+    for folder in ('live', 'archive', 'renewal'):
+        root = base/'certbot'/folder
+        if root.exists():
+            for p in root.iterdir():
+                name = p.stem if folder == 'renewal' else p.name
+                if p.name != 'README' and not re.fullmatch(r'openworld-api-(?:ip|domain)(?:-[0-9a-f]{16})?', name):
+                    fail('发现其他项目证书，拒绝清除：' + str(p))
+    for p in web.iterdir() if web.exists() else []:
+        if p.name not in ('.owner', '.well-known'):
+            fail('验证目录存在未知文件：' + str(p))
+    known = web/'.well-known'
+    if known.exists() and any(p.name != 'acme-challenge' for p in known.iterdir()):
+        fail('验证目录还被其他用途使用，拒绝清除')
+
+def receipt_path():
+    path = pathlib.Path(backup_s)
+    safe_path(path)
+    if path.parent != base/'backups' or not path.is_dir():
+        fail('部署备份目录无效')
+    return path/'deployment.json'
+
+def record():
+    path = receipt_path()
+    if path.exists():
+        fail('部署记录已存在，拒绝覆盖')
+    save_json(path, dict(version=7, status='prepared', started_ns=int(time.time()*1_000_000_000), mode=mode, host=host,
+                        base_existed=base_existed=='1', web_existed=web_existed=='1',
+                        before={str(p): capture(p) for p in (*primary, base/'renew.sh')}))
+
+def complete():
+    path = receipt_path()
+    data = json.loads(path.read_text(encoding='utf-8'))
+    data.update(status='complete', after={str(p): capture(p) for p in (*primary, base/'renew.sh')})
+    save_json(path, data)
+
+def plan():
+    current = {str(p): capture(p) for p in primary}
+    if not base.exists():
+        if any(is_owned(s) for s in current.values()) or web.exists():
+            fail('部署目录/备份缺失，无法证明部署前状态；未清除任何文件')
+        print('未找到本脚本部署，无需清除。')
+        save_json(pathlib.Path(plan_s), dict(empty=True))
+        return
+    validate_layout()
+    trees = {str(p): tree(p) for p in (base, web)}
+    for path, state in current.items():
+        if state is not None and not is_owned(state):
+            # SITE can already be restored after a failed deployment; compare to baseline below.
+            if path not in (str(site), str(stamp)):
+                fail('专属续签文件已被其他内容替换：' + path)
+    root = base/'backups'
+    safe_path(root)
+    backups = list(root.iterdir()) if root.is_dir() else []
+    if not backups or any(not p.is_dir() or not re.fullmatch(r'\d{8}-\d{6}-[A-Za-z0-9]+', p.name) for p in backups):
+        fail('缺少完整部署备份或备份目录格式异常，无法自动恢复')
+    records = {}
+    for folder in backups:
+        safe_path(folder)
+        rp = folder/'deployment.json'
+        if rp.exists():
+            safe_path(rp)
+            data = json.loads(rp.read_text(encoding='utf-8'))
+            if data.get('version') != 7 or data.get('status') not in ('prepared', 'complete', 'failed'):
+                fail('无法识别部署记录：' + str(rp))
+            records[str(folder)] = data
+    backups.sort(key=lambda p: records.get(str(p), {}).get('started_ns', p.stat().st_mtime_ns))
+    first = backups[0]
+    desired = {str(p): capture(first/p.name) for p in primary}
+    first_renew = capture(first/'renew.sh')
+    if first_renew is not None or any(desired[str(p)] is not None for p in (service, timer, stamp)) or is_owned(desired[str(site)]):
+        fail('最早备份已包含旧的脚本部署；更早备份缺失，不能冒充完整恢复')
+    first_record = records.get(str(first))
+    if first_record and (first_record['base_existed'] or first_record['web_existed']):
+        fail('最早记录显示目录在此前已存在，缺少首次部署备份')
+    # Do not trust overwritten/corrupt flat backups from v7.
+    for folder in backups:
+        rec = records.get(str(folder))
+        if rec:
+            for p in (*primary, base/'renew.sh'):
+                if capture(folder/p.name) != rec['before'][str(p)]:
+                    fail('部署前快照与记录不符：' + str(folder/p.name))
+    active_site = current[str(site)]
+    active_modes = set()
+    if is_owned(active_site):
+        active_modes.update(re.findall(r'openworld-api-(ip|domain)(?:-[0-9a-f]{16})?/', content(active_site).decode()))
+    if not active_modes and records:
+        active_modes.add(records[str(backups[-1])]['mode']) if str(backups[-1]) in records else None
+    if not active_modes:
+        renew = capture(base/'renew.sh')
+        if is_owned(renew):
+            active_modes.update(re.findall(r'CERT_NAME=openworld-api-(ip|domain)(?:-|\s)', content(renew).decode()))
+    if active_modes != {mode}:
+        fail('所选类型与当前部署不符或无法识别（当前：' + ', '.join(sorted(active_modes)) + '）；未清除')
+    if active_site is not None and not is_owned(active_site) and active_site != desired[str(site)]:
+        fail('脚本站点已被外部修改，拒绝覆盖')
+    # A v7 successful receipt detects edits to managed files; legacy files only
+    # have ownership markers, which is disclosed in the confirmation preview.
+    latest = records.get(str(backups[-1]))
+    if latest:
+        expected_files = latest['after'] if latest['status'] == 'complete' else latest['before']
+        for p in (site, service, timer, base/'renew.sh'):
+            if capture(p) != expected_files[str(p)]:
+                fail('部署后的管理文件已改变或上次部署未完整回滚，先人工核对：' + str(p))
+    for folder in reversed(backups):
+        manifest = folder/'conflicts'/'manifest.json'
+        if not manifest.exists():
+            continue
+        safe_path(manifest)
+        for item in json.loads(manifest.read_text(encoding='utf-8'))['files']:
+            p = pathlib.Path(item['path'])
+            safe_path(p)
+            if not within(p, site.parent) or p.suffix != '.conf':
+                fail('冲突恢复路径越界：' + str(p))
+            bp = pathlib.Path(item['backup'])
+            safe_path(bp)
+            if bp.parent != folder/'conflicts' or not re.fullmatch(r'\d+\.conf', bp.name):
+                fail('冲突备份路径越界：' + str(bp))
+            original = capture(bp)
+            if original is None or original['sha256'] != item['sha256']:
+                fail('冲突备份损坏：' + str(bp))
+            meta = item['metadata']
+            original.update(mode=stat.S_IMODE(meta['mode']), uid=meta['uid'], gid=meta['gid'])
+            if p == site:
+                continue  # Its complete original is in the earliest flat backup.
+            if str(p) not in current:
+                current[str(p)] = capture(p)
+                desired[str(p)] = current[str(p)]
+            state = desired[str(p)]
+            if state is None or state['sha256'] not in (item['sha256'], item['after_sha256']):
+                fail('原站点被再次编辑或恢复链断裂，拒绝覆盖：' + str(p))
+            if any(state[k] != original[k] for k in ('mode', 'uid', 'gid')):
+                fail('原站点权限已改变，拒绝覆盖：' + str(p))
+            desired[str(p)] = original
+    result = dict(empty=False, mode=mode, current=current, desired=desired, trees=trees)
+    save_json(pathlib.Path(plan_s), result)
+    print('将恢复最早备份：' + str(first))
+    for name, state in desired.items():
+        print(('恢复原文件：' if state else '删除脚本文件：') + name)
+    print('将删除专用证书/ACME账号/续签脚本/历史备份目录：' + str(base))
+    print('将删除专用证书验证目录：' + str(web))
+    print('会停止并移除本脚本的续签 service/timer；API 数据库、ID/中继、语音及其他站点不删除。')
+    if len(records) != len(backups):
+        print('旧版备份没有完整部署后摘要；已校验所有权及冲突恢复链。请核对以上清单。')
+
+def load_plan():
+    p = pathlib.Path(plan_s)
+    safe_path(p)
+    data = json.loads(p.read_text(encoding='utf-8'))
+    # Plans are not an authority to write arbitrary paths.
+    for name in data.get('current', {}):
+        p = pathlib.Path(name)
+        if p not in primary and (not within(p, site.parent) or p.suffix != '.conf'):
+            fail('计划写入路径越界')
+        safe_path(p)
+    if set(data.get('desired', {})) != set(data.get('current', {})) or set(data.get('trees', {})) != {str(base), str(web)}:
+        fail('恢复计划结构异常')
+    return data
+
+def check_current(data, files='current', check_trees=True):
+    for name, expected in data[files].items():
+        if capture(pathlib.Path(name)) != expected:
+            fail('确认后文件发生变化：' + name)
+    if check_trees:
+        for name, expected in data['trees'].items():
+            if tree(pathlib.Path(name)) != expected:
+                fail('确认后目录发生变化：' + name)
+
+def snapshot():
+    data = load_plan()
+    check_current(data)
+    archive = pathlib.Path(archive_s)
+    safe_path(archive)
+    if not archive.is_dir() or any(archive.iterdir()) or any(within(archive, p) for p in (base, web)):
+        fail('恢复保险目录不安全或非空')
+    for i, root in enumerate((base, web)):
+        if root.exists():
+            shutil.copytree(root, archive/str(i), symlinks=True, copy_function=shutil.copy2)
+            verify_copy(archive/str(i), data['trees'][str(root)])
+    check_current(data)
+    save_json(archive/'restore-plan.json', data)
+    (archive/'READY').write_text('snapshot complete\n')
+
+def apply():
+    data = load_plan()
+    if not (pathlib.Path(archive_s)/'READY').is_file():
+        fail('现场保险备份未完成')
+    check_current(data)
+    for name, desired in data['desired'].items():
+        path = pathlib.Path(name)
+        if capture(path) != data['current'][name]:
+            fail('恢复时发现并行编辑：' + name)
+        write(path, desired)
+
+def references():
+    text = pathlib.Path(dump_s).read_text(encoding='utf-8', errors='replace')
+    # Ignore comments, but intentionally fail closed on any remaining reference,
+    # including other sites borrowing the managed certificate.
+    lines = '\n'.join(line.split('#', 1)[0] for line in text.splitlines())
+    if str(base) in lines or str(web) in lines or marker in lines:
+        fail('恢复后的 Nginx 配置仍引用脚本证书/验证目录；停止清除并回滚')
+
+def purge():
+    data = load_plan()
+    check_current(data, files='desired')
+    for root in (web, base):
+        expected = data['trees'][str(root)]
+        if tree(root) != expected:
+            fail('删除前目录发生变化：' + str(root))
+        if expected is not None:
+            shutil.rmtree(root)
+
+def verify():
+    data = load_plan()
+    check_current(data, files='desired', check_trees=False)
+    if base.exists() or web.exists():
+        fail('专用目录仍存在，清除未完成')
+
+def verify_copy(root, expected):
+    actual = tree(root, require_owner=False)
+    # copy2 preserves mode/content/link, but not uid/gid. Reapply original uid/gid
+    # on recovery; do not mistake root-owned insurance copies for corrupt data.
+    strip = lambda inventory: {k: {a: b for a, b in v.items() if a not in ('uid', 'gid')} for k, v in inventory.items()}
+    if actual is None or strip(actual) != strip(expected):
+        fail('保险备份不完整或已改变：' + str(root))
+
+def rollback():
+    archive = pathlib.Path(archive_s)
+    if not (archive/'READY').exists():
+        return  # Nothing was changed before a complete snapshot.
+    data = load_plan()
+    # Validate all targets before restoring any. Never clobber concurrent edits.
+    for name, before in data['current'].items():
+        if capture(pathlib.Path(name)) not in (before, data['desired'][name]):
+            fail('回滚遇到外部编辑，请按保险备份人工恢复：' + name)
+    for i, root in enumerate((base, web)):
+        expected = data['trees'][str(root)]
+        if expected is not None:
+            verify_copy(archive/str(i), expected)
+        if root.exists():
+            actual = tree(root, require_owner=False)
+            if expected is None or any(expected.get(k) != v for k, v in actual.items()):
+                fail('回滚遇到目录外部编辑，请按保险备份人工恢复：' + str(root))
+    for i, root in enumerate((base, web)):
+        expected = data['trees'][str(root)]
+        if expected is not None:
+            for name, info in sorted(expected.items(), key=lambda pair: len(pathlib.Path(pair[0]).parts)):
+                p = root/name
+                if not p.exists() and not p.is_symlink():
+                    if info['kind'] == 'dir':
+                        p.mkdir()
+                    elif info['kind'] == 'link':
+                        p.symlink_to(info['target'])
+                    else:
+                        shutil.copy2(archive/str(i)/name, p)
+                if hasattr(os, 'chown'):
+                    os.chown(p, info['uid'], info['gid'], follow_symlinks=False)
+                if info['kind'] != 'link':
+                    os.chmod(p, info['mode'])
+                    if hasattr(os, 'setxattr'):
+                        for key in os.listxattr(p):
+                            os.removexattr(p, key)
+                        for key, value in info.get('xattrs', {}).items():
+                            os.setxattr(p, key, base64.b64decode(value, validate=True))
+    for name, before in data['current'].items():
+        write(pathlib.Path(name), before)
+    check_current(data)
+
+try:
+    if action == 'record': record()
+    elif action == 'complete': complete()
+    elif action == 'failed':
+        path = receipt_path()
+        data = json.loads(path.read_text(encoding='utf-8'))
+        data['status'] = 'failed'
+        save_json(path, data)
+    elif action == 'plan': plan()
+    elif action == 'snapshot': snapshot()
+    elif action == 'apply': apply()
+    elif action == 'references': references()
+    elif action == 'purge': purge()
+    elif action == 'verify': verify()
+    elif action == 'rollback': rollback()
+    else: fail('未知恢复操作')
+except (ValueError, OSError, KeyError, TypeError) as error:
+    sys.exit('[OpenWorld] ' + str(error))
+RESTORE_PY
+}
+restore_deployment() {
+    STAGE='检查清除恢复清单'
+    [[ -x $NGINX && -f $NGINX_CONF && -d $(dirname "$SITE") ]] || die '未找到宝塔 Nginx。'
+    [[ -d /run/systemd/system ]] || die '需要正在运行的 systemd。'
+    exec 9>/run/lock/openworld-api-https.lock
+    flock -n 9 || die '部署/续签任务正在执行，稍后重试。'
+    RESTORE_PLAN=$(mktemp)
+    restore_state plan
+    if python3 -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1])).get("empty") else 1)' "$RESTORE_PLAN"; then
+        return
+    fi
+    local unit path fragment dropins
+    for path in "$SERVICE" "$TIMER"; do
+        unit=$(basename "$path")
+        # Missing units are normal after a failed initial certificate request.
+        if [[ ! -f $path ]]; then
+            fragment=$(systemctl show "$unit" --property=FragmentPath --value 2>/dev/null || true)
+            dropins=$(systemctl show "$unit" --property=DropInPaths --value 2>/dev/null || true)
+        else
+            fragment=$(systemctl show "$unit" --property=FragmentPath --value)
+            dropins=$(systemctl show "$unit" --property=DropInPaths --value)
+        fi
+        [[ -z $dropins && ( -z $fragment || $fragment == "$path" ) ]] \
+            || die "续签单元有其他来源或自定义覆盖：$unit；请先人工核对。"
+    done
+    say '清除前将把完整现场复制到脚本旁的恢复保险目录（权限700，包含私钥，请妥善保管）。'
+    say '脚本、运行日志、恢复保险副本、共享 Docker 镜像和系统日志将保留。'
+    confirm_restore
+    RESTORE_ARCHIVE=$(mktemp -d "$(dirname "$LOG_FILE")/openworld-api-https-restore-$(date +%Y%m%d-%H%M%S)-XXXXXX")
+    chmod 700 "$RESTORE_ARCHIVE"
+    restore_state snapshot
+    systemctl is-enabled --quiet openworld-api-cert-renew.timer && TIMER_ENABLED=1 || true
+    systemctl is-active --quiet openworld-api-cert-renew.timer && TIMER_ACTIVE=1 || true
+    RESTORE_ARMED=1
+    STAGE='停止续签并恢复原站点'
+    # No other service/container is stopped. A pre-existing renewal owns the
+    # same flock and would have prevented this transaction from starting.
+    if [[ -f $TIMER ]]; then systemctl disable --now openworld-api-cert-renew.timer; fi
+    if [[ -f $SERVICE ]]; then systemctl stop openworld-api-cert-renew.service; fi
+    restore_state apply
+    systemctl daemon-reload
+    nginx_test
+    DUMP=$(mktemp)
+    "$NGINX" -T -c "$NGINX_CONF" > "$DUMP" 2>&1
+    restore_state references
+    nginx_reload
+    STAGE='清除专用证书与验证目录'
+    restore_state purge
+    restore_state verify
+    nginx_test
+    ! systemctl is-active --quiet openworld-api-cert-renew.timer || die '续签定时器仍在运行。'
+    ! systemctl is-enabled --quiet openworld-api-cert-renew.timer || die '续签定时器仍启用。'
+    ! systemctl is-active --quiet openworld-api-cert-renew.service || die '续签服务仍在运行。'
+    RESTORE_ARMED=0
+    STAGE='清除恢复完成'
+    say '已恢复备份中的部署前站点，移除脚本反代、专用证书目录、验证目录及续签任务。'
+    printf '清除前完整现场保险备份：%s\n' "$RESTORE_ARCHIVE"
+    say '脚本 HTTPS 入口已移除；依赖此 HTTPS 地址的客户端须先配置其他可用 HTTPS 入口。API 数据库、ID/中继未修改。'
+}
+# END RESTORE HELPERS
 owned_file() {
     [[ ! -L $1 ]] || die "拒绝覆盖符号链接：$1"
     if [[ -e $1 ]]; then
@@ -526,11 +1046,25 @@ atomic_install() {
 cleanup() {
     local status=$? restore_failed=0
     trap - EXIT INT TERM
+    if (( ${RESTORE_ARMED:-0} )); then
+        set +e
+        say '清除未完成，正在恢复清除前现场。'
+        if restore_state rollback; then
+            systemctl daemon-reload || restore_failed=1
+            nginx_reload || restore_failed=1
+            if (( TIMER_ENABLED )); then systemctl enable openworld-api-cert-renew.timer || restore_failed=1; fi
+            if (( TIMER_ACTIVE )); then systemctl start openworld-api-cert-renew.timer || restore_failed=1; fi
+        else
+            restore_failed=1
+        fi
+        (( restore_failed == 0 )) || printf '未能完整自动回滚，请使用保险备份人工恢复；未删除保险备份。\n' >&2
+        printf '清除前现场保险备份：%s\n' "$RESTORE_ARCHIVE" >&2
+    fi
     if (( ARMED )); then
         set +e
         say "操作未完成（阶段：$STAGE，退出码：$status），正在恢复本次修改前的反代/续签配置。"
         systemctl disable --now openworld-api-cert-renew.timer >/dev/null 2>&1
-        for target in "$SITE" "$RENEW" "$SERVICE" "$TIMER"; do
+        for target in "$SITE" "$RENEW" "$SERVICE" "$TIMER" "$STAMP"; do
             name=$(basename "$target")
             if [[ -f "$BACKUP/$name" ]]; then
                 cp -a -- "$BACKUP/$name" "$target" || restore_failed=1
@@ -547,10 +1081,12 @@ cleanup() {
         systemctl daemon-reload
         (( TIMER_ENABLED )) && systemctl enable openworld-api-cert-renew.timer
         (( TIMER_ACTIVE )) && systemctl start openworld-api-cert-renew.timer
+        if [[ -f $BACKUP/deployment.json ]]; then restore_state failed; fi
         printf '备份保留于：%s\n证书与 ACME 账号保留，便于修复后重试。\n' "$BACKUP" >&2
     fi
     [[ -z $DUMP ]] || rm -f -- "$DUMP"
     [[ -z $CONFLICT_PLAN ]] || rm -f -- "$CONFLICT_PLAN"
+    [[ -z ${RESTORE_PLAN:-} ]] || rm -f -- "$RESTORE_PLAN"
     finish_run_log "$status"
     exit "$status"
 }
@@ -561,6 +1097,8 @@ trap 'exit 143' TERM
 [[ ${1:-} != --help ]] || {
     printf '交互菜单：sudo bash openworld-api-https.sh\n'
     printf '选1：输入公网IP，留空采用自动识别结果；选2：域名必填，留空继续提示。\n'
+    printf '选3：清除并恢复 → 选IP版/域名版 → 核对恢复清单 → 明确输入1确认。\n'
+    printf '清除需要完整备份；保留脚本、日志及清除前保险副本，不删除API数据、ID/中继。\n'
     printf '直接指定 IP：sudo env ACME_EMAIL=你的邮箱 bash openworld-api-https.sh --ip 你的公网IPv4\n'
     printf '域名模式：sudo env ACME_EMAIL=你的邮箱 bash openworld-api-https.sh --domain api.example.com\n'
     printf '域名 A 记录须指向当前服务器，不配置 AAAA/CDN 代理；接受 Let\047s Encrypt 服务条款。\n'
@@ -581,13 +1119,20 @@ fi
 [[ $EUID == 0 ]] || die '请用 root 或 sudo 运行。'
 [[ $(uname -s) == Linux ]] || die '此脚本只在宝塔 Linux 服务器运行。'
 start_run_log
-for command in docker curl openssl python3 flock ss systemctl grep mktemp; do
+for command in python3 flock systemctl grep mktemp; do
     command -v "$command" >/dev/null || die "缺少命令：$command（请先安装，再重新运行）"
 done
 if [[ -z $MODE ]]; then
     [[ -t 0 ]] || die '菜单需要交互终端；非交互执行请使用 --ip 或 --domain。'
     select_target_interactively
 fi
+if [[ $ACTION == restore ]]; then
+    restore_deployment
+    exit 0
+fi
+for command in docker curl openssl ss; do
+    command -v "$command" >/dev/null || die "缺少命令：$command（请先安装，再重新运行）"
+done
 if [[ $MODE == domain ]]; then
     CERT_CHECK=-checkhost
     valid_domain_name "$PUBLIC_HOST" || die '域名格式无效；只填完整域名。'
@@ -687,16 +1232,19 @@ fi
 say '请确认安全组/防火墙已放行 TCP 80 和 443；脚本不会修改防火墙。'
 docker pull "$IMAGE"
 
+[[ ! -d $BASE ]] || BASE_EXISTED=1
+[[ ! -d $WEBROOT ]] || WEBROOT_EXISTED=1
 install -d -m 700 "$BASE" "$BASE/certbot" "$BASE/work" "$BASE/logs" "$BASE/backups"
 printf '%s\n' "$MARKER" > "$BASE/.owner"
 install -d -m 755 "$WEBROOT" "$WEBROOT/.well-known" "$WEBROOT/.well-known/acme-challenge"
 printf '%s\n' "$MARKER" > "$WEBROOT/.owner"
 BACKUP=$(mktemp -d "$BASE/backups/$(date +%Y%m%d-%H%M%S)-XXXXXX")
-for target in "$SITE" "$RENEW" "$SERVICE" "$TIMER"; do
+for target in "$SITE" "$RENEW" "$SERVICE" "$TIMER" "$STAMP"; do
     [[ ! -f $target ]] || cp -a -- "$target" "$BACKUP/$(basename "$target")"
 done
 systemctl is-enabled --quiet openworld-api-cert-renew.timer && TIMER_ENABLED=1 || true
 systemctl is-active --quiet openworld-api-cert-renew.timer && TIMER_ACTIVE=1 || true
+restore_state record
 ARMED=1
 systemctl stop openworld-api-cert-renew.timer >/dev/null 2>&1 || true
 STAGE='备份并调整冲突站点'
@@ -859,6 +1407,7 @@ STAGE='启用自动续签定时器'
 systemctl daemon-reload
 systemctl enable --now openworld-api-cert-renew.timer
 systemctl is-active --quiet openworld-api-cert-renew.timer
+restore_state complete
 ARMED=0
 say '配置完成，服务器本机 HTTPS 证书校验与 API 访问已通过。'
 printf 'API: https://%s\n后台: https://%s/_admin/\n' "$PUBLIC_HOST" "$PUBLIC_HOST"

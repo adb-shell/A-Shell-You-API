@@ -7,3 +7,4 @@ resources/admin
 release
 data/rustdeskapi.db
 scripts/OpenWorld-HTTPS/openworld-api-https-*.log
+scripts/OpenWorld-HTTPS/openworld-api-https-restore-*/
